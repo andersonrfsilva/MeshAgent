@@ -52,7 +52,7 @@
         }
         else if (config.fixture === 'marker')
         {
-            fs.appendFileSync(config.marker, 'marker\n');
+            fs.writeFileSync(config.marker, 'marker\n', { flags: 'ab' });
         }
         else if (config.fixture === 'inheritance')
         {
@@ -67,7 +67,11 @@
         else { fail('unknown fixture'); }
         process._exit(0);
     }
-    if (config.fixture) { fixture(); return; }
+    if (config.fixture)
+    {
+        try { fixture(); } catch (error) { fail('fixture ' + config.fixture + ': ' + error); }
+        return;
+    }
     assert(process.platform === 'win32', 'Windows required');
     var path = config.path || 'C:/build/ma-022/test/windows-022.js';
     var stage = config.stage || 'all';
@@ -250,7 +254,7 @@
         {
             var data = Buffer.alloc(size);
             for (var i = 0; i < size; ++i) { data[i] = i % 251; }
-            client.write(data);
+            this.write(data);
         });
         client.on('error', function (error) { fail('IPC client: ' + error); });
         client.on('data', function (data)
