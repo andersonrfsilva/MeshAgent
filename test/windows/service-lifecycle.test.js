@@ -33,7 +33,7 @@ function fixture(pointerSize)
         var timer = { callback: callback, at: f.now + delay, args: Array.prototype.slice.call(arguments, 2) };
         f.timers.push(timer); return timer;
     };
-    f.clearTimeout = function (timer) { var index = f.timers.indexOf(timer); if (index >= 0) { f.timers.splice(index, 1); } };
+    f.clearTimeout = function (timer) { var index = f.timers.indexOf(timer); assert(index >= 0, 'Cannot cancel an elapsed Duktape timer'); f.timers.splice(index, 1); };
     f.drain = function ()
     {
         var count = 0;
@@ -48,7 +48,7 @@ function fixture(pointerSize)
     function variable(value, buffer)
     {
         var bytes = buffer || Buffer.alloc(typeof value == 'number' ? value : 16);
-        return { _size: bytes.length, text: typeof value == 'string' ? value : null, Val: 1,
+        return { _size: bytes.length, text: typeof value == 'string' ? value : null, wide: buffer && buffer.wide, Val: 1,
             toBuffer: function () { return bytes; },
             Deref: function (offset, size)
             {
@@ -63,8 +63,9 @@ function fixture(pointerSize)
         CreateProcessW: function (exe, command, pa, ta, inherit, flags, env, cwd, startup, info)
         {
             assert(exe.text == (env ? f.process.env.windir + '\\system32\\cmd.exe' : f.process.execPath), 'Explicit helper executable');
-            assert(inherit === 0 && flags == (env ? 0x608 : 0x208), 'Detached process without inherited handles');
-            if (env) { f.environment = env.toBuffer().toString('utf16le'); }
+            assert(inherit === 0 && flags == (env ? 0x08000600 : 0x208), 'Independent helper without inherited handles');
+            if (env) { assert(env.wide === true, 'Unicode environment marshaling'); f.environment = env.text; }
+            assert(env ? cwd.text == f.process.env.windir : cwd === 0, 'Deletion helper does not pin the installation directory');
             assert(startup._size == (f.GM.PointerSize == 8 ? 104 : 68), 'STARTUPINFOW ABI');
             assert(startup.toBuffer().readUInt32LE(0) == startup._size, 'STARTUPINFOW cb');
             assert(info._size == f.GM.PointerSize * 2 + 8, 'PROCESS_INFORMATION ABI');

@@ -406,7 +406,15 @@ static int NativeDialogImage(void)
 		CHECK(DeleteObject(bitmap) && allocations == 0 && liveImages == 0 && liveGraphics == 0);
 	}
 	CHECK(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) == baseline);
-#define IMAGE_FAILURE(pointer, failure) do { GdiPlusFlat_Init(); ObserveGdiResources(); realStream = __SHCreateMemStream2; __SHCreateMemStream2 = ObserveStream; pointer = failure; CHECK(GetScaledImage(image_b64, strlen(image_b64), 32, 32) == NULL); CHECK(allocations == 0 && liveImages == 0 && liveGraphics == 0); if (observedStream != NULL) { CHECK(observedStream->lpVtbl->Release(observedStream) == 0); observedStream = NULL; } CHECK(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) == baseline); } while (0)
+	/* Compare each failure across a complete GDI+ lifetime, not a previous warm instance. */
+#define IMAGE_FAILURE(pointer, failure) do { \
+	GdiPlusFlat_Release(); baseline = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS); \
+	GdiPlusFlat_Init(); ObserveGdiResources(); realStream = __SHCreateMemStream2; __SHCreateMemStream2 = ObserveStream; pointer = failure; \
+	CHECK(GetScaledImage(image_b64, strlen(image_b64), 32, 32) == NULL); \
+	CHECK(allocations == 0 && liveImages == 0 && liveGraphics == 0); \
+	if (observedStream != NULL) { CHECK(observedStream->lpVtbl->Release(observedStream) == 0); observedStream = NULL; } \
+	GdiPlusFlat_Release(); CHECK(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) == baseline); \
+	} while (0)
 	IMAGE_FAILURE(__SHCreateMemStream2, FailStream);
 	IMAGE_FAILURE(__GdipCreateBitmapFromStream, FailImage);
 	IMAGE_FAILURE(__GdipGetImagePixelFormat, FailFormat);
@@ -448,6 +456,7 @@ typedef struct MeshAgentHostContainer
 	void (*serviceReady)(struct MeshAgentHostContainer*);
 } MeshAgentHostContainer;
 static MeshAgentHostContainer *agent;
+static MeshAgentHostContainer *serviceStopTimer;
 static SERVICE_STATUS serviceStatus;
 static SERVICE_STATUS_HANDLE serviceStatusHandle;
 static SRWLOCK serviceLock = SRWLOCK_INIT;
@@ -522,6 +531,8 @@ static int MeshAgent_Start(MeshAgentHostContainer *current, int argc, char **arg
 {
 	void (*timer)(void*);
 	(void)argc; (void)argv;
+	/* Removing the connection timer must not remove the lifecycle poll. */
+	if (pendingObject == current) { pendingTimer = NULL; }
 	if (scenario == 1 || scenario == 2)
 	{
 		ServiceControlHandler(SERVICE_CONTROL_STOP, 0, NULL, NULL);

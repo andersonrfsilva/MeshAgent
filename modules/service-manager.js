@@ -30,18 +30,18 @@ function spawnServiceHelper(GM, kernel, script, deletePath)
     {
         // A Duktape helper would lock the very executable it must delete. Delayed expansion keeps the path out of shell syntax.
         executable = process.env.windir + '\\system32\\cmd.exe';
-        command = '"' + executable + '" /D /V:ON /C "for /L %i in (1,1,30) do (if not exist "!MESH_SERVICE_DELETE!" exit /b 0 & del /F /Q "!MESH_SERVICE_DELETE!" >nul 2>&1 & "%SystemRoot%\\system32\\ping.exe" -n 2 127.0.0.1 >nul) & exit /b 1"';
-        var block = Buffer.from('MESH_SERVICE_DELETE=' + deletePath + '\0SystemRoot=' + process.env.windir + '\0\0', 'utf16le');
-        environment = GM.CreateVariable(block.length);
-        block.copy(environment.toBuffer());
-        flags |= 0x400;
+        command = '"' + executable + '" /D /E:ON /V:ON /C for /L %i in (1,1,30) do @if exist "!MESH_SERVICE_DELETE!" ("!SystemRoot!\\system32\\ping.exe" -n 2 127.0.0.1 >nul & del /F /Q "!MESH_SERVICE_DELETE!" >nul 2>&1)';
+        environment = GM.CreateVariable('MESH_SERVICE_DELETE=' + deletePath + '\0SystemRoot=' + process.env.windir + '\0\0', { wide: true });
+        // cmd's FOR loop needs a hidden console rather than DETACHED_PROCESS.
+        flags = 0x08000600;
     }
     else
     {
         command = '"' + executable + '" -b64exec ' + Buffer.from(script).toString('base64');
     }
     if (kernel.CreateProcessW(GM.CreateVariable(executable, { wide: true }),
-        GM.CreateVariable(command, { wide: true }), 0, 0, 0, flags, environment, 0, startup, info).Val == 0)
+        GM.CreateVariable(command, { wide: true }), 0, 0, 0, flags, environment,
+        deletePath != null ? GM.CreateVariable(process.env.windir, { wide: true }) : 0, startup, info).Val == 0)
     {
         throw ('Service helper failed with error: ' + kernel.GetLastError().Val);
     }
@@ -62,6 +62,7 @@ var restartServiceHelper = [
     '    process._exit(error ? 1 : 0);',
     '}',
     'function running() {',
+    '    timer = null;',
     '    try {',
     '        var status = service.status;',
     '        if (status.state == "RUNNING") { finish(); return; }',
@@ -71,7 +72,7 @@ var restartServiceHelper = [
     '}',
     'try {',
     '    service = require("service-manager").manager.getService(name);',
-    '    timer = setTimeout(function () { finish("Restart stop timeout"); }, 15000);',
+    '    timer = setTimeout(function () { timer = null; finish("Restart stop timeout"); }, 15000);',
     '    service.stop().then(function () {',
     '        if (finished) { return; }',
     '        clearTimeout(timer); timer = null;',
@@ -1023,7 +1024,8 @@ function serviceManager()
                     retVal._stopEx = function(s, p)
                     {
                         if (p._settled) { return; }
-                        if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+                        // Duktape has already removed a timer before invoking its callback.
+                        p.timer = null;
                         function settle(error, value)
                         {
                             p._settled = true;

@@ -82,6 +82,8 @@ char **g_serviceArgv;
 static SRWLOCK serviceLock = SRWLOCK_INIT;
 static int serviceStopRequested = 0;
 static int serviceInitialized = 0;
+/* Connection retries remove timers keyed by agent; stopping must have a separate identity. */
+static MeshAgentHostContainer *serviceStopTimer = NULL;
 extern int gRemoteMouseRenderDefault;
 char *DIALOG_LANG = NULL;
 
@@ -284,9 +286,10 @@ static void Service_RequestStop(void)
 
 static void Service_StopPoll(void *object)
 {
-	MeshAgentHostContainer *current = (MeshAgentHostContainer*)object;
+	MeshAgentHostContainer *current;
 	int stop;
 	AcquireSRWLockExclusive(&serviceLock);
+	current = *(MeshAgentHostContainer**)object;
 	stop = serviceStopRequested;
 	if (!stop && serviceStatusHandle != 0 && serviceStatus.dwCurrentState == SERVICE_START_PENDING)
 	{
@@ -294,7 +297,7 @@ static void Service_StopPoll(void *object)
 	}
 	ReleaseSRWLockExclusive(&serviceLock);
 	if (stop) { MeshAgent_Stop(current); }
-	else { ILibLifeTime_AddEx(ILibGetBaseTimer(current->chain), current, 100, Service_StopPoll, NULL); }
+	else { ILibLifeTime_AddEx(ILibGetBaseTimer(current->chain), object, 100, Service_StopPoll, NULL); }
 }
 
 static void Service_Ready(MeshAgentHostContainer *current)
@@ -313,10 +316,11 @@ static MeshAgentHostContainer *Service_CreateAgent(MeshCommand_AuthInfo_Capabili
 	MeshAgentHostContainer *current = MeshAgent_Create(capabilities);
 	AcquireSRWLockExclusive(&serviceLock);
 	agent = current;
+	serviceStopTimer = current;
 	ReleaseSRWLockExclusive(&serviceLock);
 	if (current != NULL)
 	{
-		ILibLifeTime_AddEx(ILibGetBaseTimer(current->chain), current, 0, Service_StopPoll, NULL);
+		ILibLifeTime_AddEx(ILibGetBaseTimer(current->chain), &serviceStopTimer, 0, Service_StopPoll, NULL);
 	}
 	return current;
 }
@@ -327,6 +331,7 @@ static void Service_DestroyAgent(void)
 	AcquireSRWLockExclusive(&serviceLock);
 	current = agent;
 	agent = NULL;
+	serviceStopTimer = NULL;
 	ReleaseSRWLockExclusive(&serviceLock);
 	if (current != NULL) { MeshAgent_Destroy(current); }
 }

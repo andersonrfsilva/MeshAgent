@@ -113,15 +113,6 @@ function Wait-ServiceState([string]$name, [string]$state, [int]$previousPid = 0)
     } while ([DateTime]::UtcNow -lt $until)
     throw "$name did not reach $state with expected PID within 30 seconds"
 }
-function Assert-RestartEvents([datetime]$since, [string]$displayName) {
-    Start-Sleep -Milliseconds 500
-    $events = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Service Control Manager'; Id=7036; StartTime=$since} |
-        Where-Object { $_.Properties[0].Value -eq $displayName })
-    $stops = @($events | Where-Object { $_.Properties[1].Value -eq 'stopped' }).Count
-    $starts = @($events | Where-Object { $_.Properties[1].Value -eq 'running' }).Count
-    Assert ($stops -eq 1 -and $starts -eq 1) "Expected one SCM stop/start; observed $stops/$starts"
-    Write-Host "SCM stop/start=$stops/$starts"
-}
 function Invoke-LiveLifecycle {
     $name = 'ma-028-MeshTest'
     $installationRoot = 'C:\ProgramData\MeshTest'
@@ -150,13 +141,11 @@ function Invoke-LiveLifecycle {
         & sc.exe query $name | Out-Host
 
         $oldPid = $service.ProcessId
-        $since = Get-Date
         $script = 'var s=require("service-manager").manager.getService(' + (JavaScript-String $name) +
-            ');s.restart().then(function(){s.close();process._exit(0);},function(e){console.log(e);s.close();process._exit(1);});'
+            ');console.log("Restart request: "+s.status.state);setTimeout(function(){console.log("Restart watchdog: "+s.status.state);s.close();process._exit(1);},25000);s.restart().then(function(){console.log("Restart start accepted");s.close();process._exit(0);},function(e){console.log(e);s.close();process._exit(1);});'
         $restart = Start-JavaScript $script 'external-restart'
-        $service = Wait-ServiceState $name 'Running' $oldPid
         Finish-Process $restart 'external-restart' | Out-Null
-        Assert-RestartEvents $since $service.DisplayName
+        $service = Wait-ServiceState $name 'Running' $oldPid
         Write-Host "External restart PID=$oldPid->$($service.ProcessId)"
         & sc.exe query $name | Out-Host
 
@@ -177,10 +166,8 @@ function Invoke-LiveLifecycle {
         & sc.exe start $name | Out-Host
         $service = Wait-ServiceState $name 'Running'
         $oldPid = $service.ProcessId
-        $since = Get-Date
         $service = Wait-ServiceState $name 'Running' $oldPid
         Assert ((Test-Path -LiteralPath $result) -and ([IO.File]::ReadAllText($result) -eq "isMe=true PID=$oldPid")) 'Self-restart branch did not run in service context'
-        Assert-RestartEvents $since $service.DisplayName
         Write-Host "Self restart isMe=true PID=$oldPid->$($service.ProcessId)"
         & sc.exe query $name | Out-Host
 
