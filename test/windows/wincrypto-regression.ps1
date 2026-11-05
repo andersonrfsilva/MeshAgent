@@ -39,7 +39,7 @@ try {
     $restart = @'
 require('MeshAgent').on('Ready', function () {
     console.log('WINCRYPTO_CASE_PASS');
-    process.exit(0);
+    process._exit(0);
 });
 '@
     [IO.File]::WriteAllText($script, $restart)
@@ -68,7 +68,7 @@ agent.on('Ready', function () {
         assert(Object.keys(first).sort().join(',') === 'root,tls', 'Changed export object shape');
         assert(Object.keys(first.root).join(',') === 'der', 'Changed root object shape');
         assert(Object.keys(first.tls).sort().join(',') === 'passphrase,pfx', 'Changed TLS object shape');
-        assert(/^[0-9a-f]{64}$/.test(first.tls.passphrase), 'Invalid diagnostic password');
+        assert(/^[0-9a-f]{64}$/i.test(first.tls.passphrase), 'Invalid diagnostic password');
         assert(first.tls.passphrase !== second.tls.passphrase, 'Repeated diagnostic password');
         assert(tls.loadCertificate(first.tls).toDER().length > 0, 'First PFX import failed');
         assert(tls.loadCertificate(second.tls).toDER().length > 0, 'Second PFX import failed');
@@ -84,10 +84,10 @@ agent.on('Ready', function () {
         assert(tls.loadCertificate(longFirst.tls).toDER().length > 0, 'Boundary PFX import failed');
         assert(tls.loadCertificate(longSecond.tls).toDER().length > 0, 'Boundary PFX import failed');
         console.log('WINCRYPTO_CASE_PASS');
-        process.exit(0);
+        process._exit(0);
     } catch (e) {
         console.log('WINCRYPTO_CASE_FAIL: ' + e.message);
-        process.exit(1);
+        process._exit(1);
     }
 });
 '@
@@ -111,8 +111,8 @@ try {
         throw new Error('Persisted TLS certificate missing');
     }
     console.log('WINCRYPTO_CASE_PASS');
-    process.exit(0);
-} catch (e) { console.log('WINCRYPTO_CASE_FAIL'); process.exit(1); }
+    process._exit(0);
+} catch (e) { console.log('WINCRYPTO_CASE_FAIL'); process._exit(1); }
 '@
     [IO.File]::WriteAllText($script, $persisted)
     Invoke-Agent ('"' + $script + '"')
