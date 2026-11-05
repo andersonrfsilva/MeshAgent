@@ -15,7 +15,7 @@ function loadModule(name, dependencies)
         return require(key);
     };
     new Function('require', 'module', 'exports', 'console', 'Date', source)(localRequire, module, module.exports,
-        { info1: function () {} }, dependencies.Date || Date);
+        { info1: function () {}, log: function () {} }, dependencies.Date || Date);
     return module.exports;
 }
 
@@ -672,8 +672,9 @@ function wifiResourceTests()
         var test = scenario({ ssidLength: length, querySsidLength: length });
         test.notify();
         var point = test.scanner.GetConnectedNetwork();
-        assert(test.emitted.length === 1 && test.emitted[0].ssid.length === length, 'BSS SSID boundary');
-        assert(point.ssid.length === length, 'query SSID boundary');
+        var expected = length === 0 ? '' : 'abc';
+        assert(test.emitted.length === 1 && test.emitted[0].ssid.split('\0')[0] === expected, 'BSS SSID boundary');
+        assert(point.ssid.split('\0')[0] === expected, 'query SSID boundary');
         test.balanced(); test.scanner.shutdown();
     });
     [{ queryFail: true }, { nullQuery: true }, { querySize: 8 }, { querySsidLength: 33 }].forEach(function (options)
@@ -911,3 +912,418 @@ function uiResourceTests()
 exports.uiResourceTests = uiResourceTests;
 
 exports.uiAndWifi = function () { uiResourceTests(); wifiResourceTests(); console.log("uiAndWifi PASS"); };
+
+exports.uiLive = function ()
+{
+    var source = fs.readFileSync((exports.sourceDirectory || 'modules') + '/notifybar-desktop.js').toString();
+    var registration = source.substring(source.indexOf('var SHM,'), source.indexOf('const x_icon'));
+    var functions = source.substring(source.indexOf('function RGB('), source.indexOf('function windows_notifybar_check('));
+    var gm = require('_GenericMarshal');
+    var api = new Function('GM', 'process', 'Buffer', 'SmoothingModeAntiAlias', 'InterpolationModeBicubic',
+        registration + functions + '\nreturn { image: getScaledImage, release: windows_notifybar_releaseImages };')(gm, process, Buffer, 5, 8);
+    var icon = /const x_icon = '([^']+)'/.exec(source)[1];
+    var user32 = gm.CreateNativeProxy('user32.dll');
+    user32.CreateMethod('GetGuiResources');
+    var kernel32 = gm.CreateNativeProxy('kernel32.dll');
+    kernel32.CreateMethod('GetCurrentProcess');
+    var processHandle = kernel32.GetCurrentProcess();
+    function cycle()
+    {
+        var owner = { _icon: api.image(icon, 16, 16, {}) };
+        assert(owner._icon, 'native image creation failed');
+        api.release.call(owner);
+    }
+    for (var warm = 0; warm < 10; ++warm) { cycle(); }
+    var before = user32.GetGuiResources(processHandle, 0).Val;
+    for (var i = 0; i < 100; ++i) { cycle(); }
+    var after = user32.GetGuiResources(processHandle, 0).Val;
+    assert(after === before, 'GDI growth: ' + before + ' -> ' + after);
+    console.log('images=100 GDI=' + before + ',' + after + ' PASS');
+};
+
+function certificateResourceTests()
+{
+    function throws(call, message)
+    {
+        var failed = false;
+        try { call(); } catch (error) { failed = true; }
+        assert(failed, message);
+    }
+    function fixture(pointerSize, failure, keySpec, needFree)
+    {
+        var addresses = {}, nextAddress = 1, handles = [], allocations = 0, acquired = false;
+        var released = { certificate: 0, provider: 0, store: 0, cng: 0, legacy: 0 };
+        var nativeStorage = [], cert, privateKey, module, tlsBytes;
+        function variable(value, nativeOwner)
+        {
+            var bytes = typeof value == 'number' ? Buffer.alloc(value) : Buffer.from(value + '\0');
+            function view(buffer)
+            {
+                var object = {
+                    Val: 1,
+                    toBuffer: function () { assert(!nativeOwner || !nativeOwner.dead, 'read after native free'); return buffer; },
+                    pointerBuffer: function () { var p = Buffer.alloc(pointerSize); p.writeUInt32LE(object.address, 0); return p; },
+                    Deref: function (offset, length)
+                    {
+                        object.toBuffer();
+                        if (arguments.length == 2) { return view(buffer.slice(offset, offset + length)); }
+                        var target = addresses[buffer.readUInt32LE(0)];
+                        assert(target, 'NULL or unknown pointer dereference');
+                        if (arguments.length == 0) { return target; }
+                        return target.Deref(0, offset);
+                    },
+                    getPointerPointer: function () { var p = variable(pointerSize); object.pointerBuffer().copy(p.toBuffer()); return p; },
+                    prependOnceListener: function (name, callback) { object.finalizer = callback; }
+                };
+                Object.defineProperty(object, 'String', { get: function () { return object.toBuffer().toString().split('\0')[0]; } });
+                object.address = nextAddress++;
+                addresses[object.address] = object;
+                return object;
+            }
+            return view(bytes);
+        }
+        function handle(kind)
+        {
+            var h = variable(pointerSize);
+            h.kind = kind;
+            h.dead = false;
+            handles.push(h);
+            return h;
+        }
+        function free(h, kind)
+        {
+            assert(!h.dead, 'double free: ' + kind);
+            h.dead = true;
+            released[kind]++;
+        }
+        function pointer(target, destination, offset)
+        {
+            target.pointerBuffer().copy(destination.toBuffer(), offset || 0);
+        }
+        function nativeVariable(value)
+        {
+            var v = variable(value, cert);
+            nativeStorage.push(v);
+            return v;
+        }
+        function blob(destination, offset, data)
+        {
+            destination.toBuffer().writeUInt32LE(data.toBuffer().length, offset);
+            pointer(data, destination, offset + pointerSize);
+        }
+        function createCertificate()
+        {
+            cert = handle('certificate');
+            var context = nativeVariable(pointerSize == 4 ? 20 : 40);
+            cert.Deref = function (offset, length) { return context.Deref(offset, length); };
+            var der = nativeVariable('DER');
+            pointer(der, context, pointerSize);
+            context.toBuffer().writeUInt32LE(der.toBuffer().length, pointerSize * 2);
+            var info = nativeVariable(pointerSize == 4 ? 112 : 208);
+            pointer(info, context, pointerSize == 4 ? 12 : 24);
+            var subject = nativeVariable('SUBJECT');
+            blob(info, pointerSize == 4 ? 48 : 80, subject);
+            var publicInfo = info.Deref(pointerSize == 4 ? 56 : 96, pointerSize == 4 ? 24 : 48);
+            var oid = nativeVariable('1.2.840.113549.1.1.1');
+            pointer(oid, publicInfo, 0);
+            var parameters = nativeVariable('PARAM');
+            blob(publicInfo, pointerSize, parameters);
+            var key = nativeVariable('PUBLIC');
+            blob(publicInfo, pointerSize == 4 ? 12 : 24, key);
+            return cert;
+        }
+        function result(value) { return { Val: value }; }
+        var crypt = {
+            CertStrToNameA: function (encoding, subject, type, reserved, output, size)
+            {
+                if (failure == 'name') { return result(0); }
+                size.toBuffer().writeUInt32LE(4, 0);
+                return result(1);
+            },
+            CertOpenStore: function () { return failure == 'store' ? result(0) : handle('store'); },
+            CertCloseStore: function (h) { free(h, 'store'); return result(1); },
+            CertFindCertificateInStore: function ()
+            {
+                if (failure == 'findThrow') { throw new Error('find failure'); }
+                return failure == 'find' ? result(0) : createCertificate();
+            },
+            CertFreeCertificateContext: function (h) { free(h, 'certificate'); return result(1); },
+            CertCreateSelfSignCertificate: function () { return failure == 'create' ? result(0) : createCertificate(); },
+            CryptAcquireCertificatePrivateKey: function (c, flags, reserved, key, spec, owned)
+            {
+                if (failure == 'acquire') { return result(0); }
+                privateKey = handle(needFree ? (keySpec == 0xffffffff ? 'cng' : 'legacy') : 'borrowed');
+                pointer(privateKey, key);
+                spec.toBuffer().writeUInt32LE(keySpec, 0);
+                owned.toBuffer().writeUInt32LE(needFree, 0);
+                acquired = true;
+                return result(1);
+            },
+            CryptSignMessage: function (parameters, detached, count, messages, lengths, output, size)
+            {
+                assert(!cert.dead, 'signing freed certificate');
+                size.toBuffer().writeUInt32LE(4, 0);
+                return result(1);
+            },
+            CryptSignAndEncodeCertificate: function (key, spec, encoding, type, info, algorithm, reserved, output, size)
+            {
+                assert(!cert.dead && !key.dead, 'signing freed key');
+                size.toBuffer().writeUInt32LE(4, 0);
+                return result(1);
+            }
+        };
+        var ncrypt = {
+            NCryptOpenStorageProvider: function (p)
+            {
+                if (failure == 'provider') { return result(1); }
+                pointer(handle('provider'), p);
+                return result(0);
+            },
+            NCryptFreeObject: function (h) { free(h, h.kind); return result(0); }
+        };
+        var advapi = { CryptReleaseContext: function (h) { free(h, 'legacy'); return result(1); } };
+        var kernel = {
+            GetLastError: function () { return result(5); },
+            GetSystemTime: function (time) { time.toBuffer().writeUInt16LE(2026, 0); }
+        };
+        var marshal = {
+            PointerSize: pointerSize,
+            CreateVariable: function (value)
+            {
+                if (acquired && typeof failure == 'number' && ++allocations == failure) { throw new Error('copy allocation failure'); }
+                return variable(value);
+            },
+            CreatePointer: function () { return variable(pointerSize); },
+            CreateNativeProxy: function (name)
+            {
+                var proxy = name == 'Crypt32.dll' ? crypt : name == 'Ncrypt.dll' ? ncrypt : name == 'Advapi32.dll' ? advapi : name == 'Kernel32.dll' ? kernel : {};
+                proxy.CreateMethod = function () {};
+                return proxy;
+            }
+        };
+        return {
+            dependencies: {
+                _GenericMarshal: marshal,
+                tls: { loadCertificate: function (options)
+                {
+                    assert(!cert.dead, 'certificate freed before copying');
+                    tlsBytes = options.cer;
+                    if (failure == 'load') { throw new Error('TLS load failure'); }
+                    return options;
+                } }
+            },
+            released: released,
+            check: function ()
+            {
+                for (var i = 0; i < handles.length; ++i)
+                {
+                    assert(handles[i].kind == 'borrowed' || handles[i].dead, 'owned handle leaked: ' + handles[i].kind);
+                }
+            },
+            independent: function (c)
+            {
+                assert(c.publicKey.toString('hex') == Buffer.from('PUBLIC\0').toString('hex'), 'public key copy changed');
+                assert(c.Subject._data.toBuffer().toString('hex') == Buffer.from('SUBJECT\0').toString('hex'), 'subject copy changed');
+                assert(c.SubjectPublicKeyInfo._key._data.toBuffer().toString('hex') == Buffer.from('PUBLIC\0').toString('hex'), 'public key structure copy changed');
+                assert(c.SubjectPublicKeyInfo._parameters._data.toBuffer().toString('hex') == Buffer.from('PARAM\0').toString('hex'), 'algorithm parameters copy changed');
+                assert(c.SubjectPublicKeyInfo._oid.String == '1.2.840.113549.1.1.1', 'OID copy changed');
+            }
+        };
+    }
+    var sizes = [4, 8], sizeIndex, f, store, crypto, certificate, i;
+    for (sizeIndex = 0; sizeIndex < sizes.length; ++sizeIndex)
+    {
+        var size = sizes[sizeIndex];
+        var storeFailures = ['name', 'provider', 'store', 'find', 'findThrow', 'load'];
+        for (i = 0; i < storeFailures.length; ++i)
+        {
+            f = fixture(size, storeFailures[i], 2, 1);
+            store = loadModule('win-certstore', f.dependencies);
+            throws(function () { store.GetCertificate('CN=test', 0); }, 'store failure must throw');
+            f.check();
+        }
+        f = fixture(size, null, 2, 1);
+        store = loadModule('win-certstore', f.dependencies);
+        var loaded = store.GetCertificate('CN=test', 0);
+        assert(loaded.cer.toString('hex') == Buffer.from('DER\0').toString('hex'), 'DER must survive certificate free');
+        f.check();
+        var provider = store.OpenCryptoProvider();
+        var opened = store.OpenStore(provider, 0);
+        opened.close(); opened.close(); opened.finalizer.call(opened); opened.finalizer.call(opened);
+        provider.close(); provider.close(); provider.finalizer.call(provider); provider.finalizer.call(provider);
+        throws(function () { store.OpenStore(provider, 0); }, 'closed provider must reject use');
+        f.check();
+        var cryptoFailures = ['name', 'create', 'acquire', 1, 2, 3, 4, 5, 6, 7, 8];
+        for (i = 0; i < cryptoFailures.length; ++i)
+        {
+            f = fixture(size, cryptoFailures[i], 2, 1);
+            crypto = loadModule('win-crypto', f.dependencies);
+            throws(function () { crypto.makeCert({ CN: 'test', _algorithm: 'SHA256', _years: 1 }); }, 'makeCert failure must throw');
+            f.check();
+        }
+        var specs = [2, 0xffffffff];
+        for (var s = 0; s < specs.length; ++s)
+        {
+            for (var owned = 0; owned <= 1; ++owned)
+            {
+                f = fixture(size, null, specs[s], owned);
+                crypto = loadModule('win-crypto', f.dependencies);
+                certificate = crypto.makeCert({ CN: 'test', _algorithm: 'SHA256', _years: 1 });
+                assert(f.released.certificate == 0, 'certificate released before consumer completion');
+                certificate.signMessage(Buffer.from('message'), { hashAlgorithm: 'SHA256' });
+                crypto.SignCertificate(certificate, {});
+                crypto.SignCertRequest_old(certificate, {});
+                var publicKey = certificate.publicKey;
+                if (owned) { certificate.close(); }
+                else { certificate.finalizer.call(certificate); }
+                certificate.close(); certificate.finalizer.call(certificate); certificate.finalizer.call(certificate);
+                assert(f.released.certificate == 1, 'certificate release count');
+                assert(f.released.cng == (owned && specs[s] == 0xffffffff ? 1 : 0), 'CNG release count');
+                assert(f.released.legacy == (owned && specs[s] != 0xffffffff ? 1 : 0), 'legacy release count');
+                assert(publicKey.toString('hex') == Buffer.from('PUBLIC\0').toString('hex'), 'independent public key bytes');
+                f.independent(certificate);
+                throws(function () { certificate.signMessage(null, null); }, 'closed signMessage must throw');
+                throws(function () { crypto.SignCertificate(certificate, null); }, 'closed SignCertificate must throw');
+                throws(function () { crypto.SignCertRequest_old(certificate, null); }, 'closed request signing must throw');
+                f.check();
+            }
+        }
+    }
+}
+
+function processHandleResourceTests()
+{
+    var fs = require('fs');
+    var directory = exports.sourceDirectory || 'modules';
+    var source = fs.readFileSync(directory + '/util-descriptors.js').toString();
+    var start = source.indexOf('function win_getProcessHandle(pid)');
+    var end = source.indexOf('\nswitch (process.platform)', start);
+    assert(start >= 0 && end > start, 'process handle source boundaries');
+    var functionSource = source.substring(start, end);
+
+    function scenario(failure)
+    {
+        var state = { owned: 0, closes: 0, finalizer: null };
+        var nativeHandle = { Val: 123, _ptr: {}, prependOnceListener: function (event, callback)
+        {
+            assert(event === '~', 'native handle finalizer event');
+            if (failure === 'listener') { throw new Error('injected listener failure'); }
+            state.finalizer = callback;
+        } };
+        var kernel = {
+            CreateMethod: function (name)
+            {
+                if (failure === 'method') { throw new Error('injected method failure'); }
+                assert(name === 'OpenProcess' || name === 'CloseHandle', 'unexpected native method');
+            },
+            OpenProcess: function (access, inherit, pid)
+            {
+                assert(access === 0x00100000 && inherit === 0 && pid === 42, 'OpenProcess arguments');
+                if (failure === 'open') { throw new Error('injected open failure'); }
+                if (failure === 'null') { return null; }
+                if (failure === 'native-null') { return { Val: 0 }; }
+                ++state.owned;
+                return nativeHandle;
+            },
+            CloseHandle: function (handle)
+            {
+                assert(handle === nativeHandle, 'CloseHandle preserves native marshalling identity');
+                assert(state.owned === 1, 'CloseHandle called twice');
+                --state.owned;
+                ++state.closes;
+            }
+        };
+        var getHandle = new Function('require', 'SYNCHRONIZE', 'return (' + functionSource + ');')(
+            function (name)
+            {
+                assert(name === '_GenericMarshal', 'unexpected handle dependency');
+                return { CreateNativeProxy: function () { return kernel; } };
+            }, 0x00100000);
+        state.handle = getHandle.call({}, 42);
+        state.nativeHandle = nativeHandle;
+        return state;
+    }
+    ['null', 'native-null', 'open', 'method', 'listener'].forEach(function (failure)
+    {
+        var state = scenario(failure);
+        assert(state.handle === null, failure + ' must return null');
+        assert(state.owned === 0, failure + ' leaked process handle');
+    });
+    [false, true].forEach(function (finalizeFirst)
+    {
+        var state = scenario();
+        assert(state.handle === state.nativeHandle, 'returned handle must remain the native object');
+        assert(state.handle._ptr === state.nativeHandle._ptr, 'native pointer identity changed');
+        if (finalizeFirst) { state.finalizer.call(state.handle); }
+        state.handle.close();
+        state.handle.close();
+        state.finalizer.call(state.handle);
+        state.finalizer.call(state.handle);
+        assert(state.closes === 1 && state.owned === 0, 'process handle release must be idempotent');
+    });
+
+    var notifySource = fs.readFileSync(directory + '/notifybar-desktop.js').toString();
+    var scriptStart = notifySource.indexOf('    var script = Buffer.from(', notifySource.indexOf('function windows_notifybar_system('));
+    var scriptEnd = notifySource.indexOf('\n', scriptStart);
+    assert(scriptStart >= 0 && scriptEnd > scriptStart, 'notify child script source boundaries');
+    var scriptSource = notifySource.substring(scriptStart, scriptEnd);
+    ['null', 'signaled', 'close', 'exit', 'add', 'listener', 'display'].forEach(function (operation)
+    {
+        var state = scenario(operation === 'null' ? 'native-null' : undefined);
+        var signaled, closed, exiting, registered = false, exits = 0, removes = 0;
+        var descriptors = {
+            addDescriptor: function (handle)
+            {
+                assert(handle === state.nativeHandle && state.owned === 1, 'descriptor lost native handle');
+                registered = true;
+                if (operation === 'add') { throw new Error('injected add failure'); }
+                return { on: function (event, callback)
+                {
+                    if (operation === 'listener') { throw new Error('injected signal listener failure'); }
+                    signaled = callback;
+                } };
+            },
+            removeDescriptor: function (handle)
+            {
+                assert(handle === state.nativeHandle && state.owned === 1, 'wait removed after handle close');
+                registered = false;
+                ++removes;
+            }
+        };
+        function notify()
+        {
+            if (operation === 'display') { throw new Error('injected display failure'); }
+            return { on: function (event, callback) { closed = callback; } };
+        }
+        notify.DefaultPinned = false;
+        notify.MaxWidth = 400;
+        var childProcess = { pid: 42, once: function (event, callback) { exiting = callback; }, _exit: function ()
+        {
+            ++exits;
+            if (exiting) { exiting(); }
+        } };
+        function childRequire(name)
+        {
+            if (name === 'notifybar-desktop') { return notify; }
+            if (name === 'util-descriptors') { return { getProcessHandle: function () { return state.handle; } }; }
+            if (name === 'DescriptorEvents') { return descriptors; }
+            throw new Error('unexpected child dependency ' + name);
+        }
+        var encoded = new Function('Buffer', 'require', 'process', 'title', 'options', scriptSource + '\nreturn script;')(
+            Buffer, childRequire, childProcess, 'test', {});
+        var failed = false;
+        try { new Function('require', 'process', Buffer.from(encoded, 'base64').toString())(childRequire, childProcess); }
+        catch (error) { failed = true; }
+        assert(failed === (operation === 'add' || operation === 'listener' || operation === 'display'), 'unexpected child failure: ' + operation);
+        if (operation === 'signaled') { assert(state.owned === 1, 'handle must survive until signal'); signaled(); }
+        if (operation === 'close') { closed(); }
+        if (operation === 'exit') { exiting(); }
+        if (exiting) { exiting(); }
+        if (state.finalizer) { state.finalizer.call(state.handle); }
+        assert(!registered && state.owned === 0, operation + ' leaked child process wait or handle');
+        assert(removes === (operation === 'null' ? 0 : 1), operation + ' must remove wait exactly once');
+        if (operation === 'null' || operation === 'signaled' || operation === 'close') { assert(exits === 1, operation + ' must exit child'); }
+    });
+}
+
+exports.certificatesAndHandles = function () { certificateResourceTests(); processHandleResourceTests(); console.log("certificatesAndHandles PASS"); };

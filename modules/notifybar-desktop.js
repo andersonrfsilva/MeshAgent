@@ -98,6 +98,7 @@ if (process.platform == 'win32')
 
     gdip = GM.CreateNativeProxy('Gdiplus.dll');
     gdip.CreateMethod('GdipBitmapSetResolution');
+    gdip.GdipBitmapSetResolution._callType = 0x80000003; // REAL arguments are passed by address to the typed native handler.
     gdip.CreateMethod('GdipCreateBitmapFromStream');
     gdip.CreateMethod('GdipCreateBitmapFromScan0');
     gdip.CreateMethod('GdipCreateHBITMAPFromBitmap');
@@ -181,7 +182,7 @@ function getScaledImage(b64, width, height, options)
         var REAL_w = GM.CreateVariable(4);
         if (gdip.GdipGetImageHorizontalResolution(pimage, REAL_w).Val != 0) { return (null); }
         if (gdip.GdipGetImageVerticalResolution(pimage, REAL_h).Val != 0) { return (null); }
-        if (gdip.GdipBitmapSetResolution(nb, REAL_w.toBuffer().readFloatLE(), REAL_h.toBuffer().readFloatLE()).Val != 0) { return (null); }
+        if (gdip.GdipBitmapSetResolution(nb, REAL_w, REAL_h).Val != 0) { return (null); }
         if (gdip.GdipGetImageGraphicsContext(nb, graphicsOut).Val != 0) { return (null); }
         graphics = graphicsOut.Deref();
         if (gdip.GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias).Val != 0) { return (null); }
@@ -230,7 +231,8 @@ function windows_notifybar_system(title, tsid, options)
     var ret = {};
     if (!options) { options = {}; }
 
-    var script = Buffer.from("require('notifybar-desktop').DefaultPinned=" + require('notifybar-desktop').DefaultPinned + ";require('notifybar-desktop').MaxWidth=" + require('notifybar-desktop').MaxWidth + ";require('notifybar-desktop')('" + title + "', " + JSON.stringify(options) + ").on('close', function(){process._exit();});require('DescriptorEvents').addDescriptor(require('util-descriptors').getProcessHandle(" + process.pid + ")).on('signaled', function(){process._exit();});").toString('base64');
+    // Keep the native handle anchored until its wait is removed, including child shutdown.
+    var script = Buffer.from("require('notifybar-desktop').DefaultPinned=" + require('notifybar-desktop').DefaultPinned + ";require('notifybar-desktop').MaxWidth=" + require('notifybar-desktop').MaxWidth + ";var descriptors=require('DescriptorEvents');var parentHandle=require('util-descriptors').getProcessHandle(" + process.pid + ");function releaseParent(){if(parentHandle){descriptors.removeDescriptor(parentHandle);parentHandle.close();parentHandle=null;}}function finish(){releaseParent();process._exit();}if(!parentHandle){process._exit();}else{try{process.once('exit',releaseParent);descriptors.addDescriptor(parentHandle).on('signaled',finish);require('notifybar-desktop')('" + title + "', " + JSON.stringify(options) + ").on('close',finish);}catch(e){releaseParent();throw e;}}").toString('base64');
 
     require('events').EventEmitter.call(ret, true)
         .createEvent('close')

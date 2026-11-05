@@ -107,6 +107,7 @@ typedef PTRSIZE(APICALLTYPE *C20)(PTRSIZE V1, VARIANT V2, VARIANT V3, VARIANT V4
 
 typedef uintptr_t(__stdcall *Z1)(uintptr_t V1, uintptr_t V2, uintptr_t V3, uintptr_t V4, VARIANT V5, VARIANT V6, uintptr_t V7, VARIANT V8, uintptr_t V9);
 typedef uintptr_t(__stdcall *Z2)(uintptr_t V1, VARIANT V2, uintptr_t V3);
+typedef int(__stdcall *Z3)(uintptr_t V1, float V2, float V3);
 
 #endif
 
@@ -133,6 +134,14 @@ uintptr_t ILibDuktape_GenericMarshal_MethodInvoke_CustomEx(int parms, void *fptr
 			{
 				if (check) { return(1); }
 				retVal = ((Z2)fptr)(vars[0], ((VARIANT*)vars[1])[0], vars[2]);
+			}
+			break;
+		case 3:
+			if (parms == 3)
+			{
+				if (check) { return(1); }
+				// GDI+ REAL arguments must use floating-point registers on x64.
+				retVal = ((Z3)fptr)(vars[0], *((float*)vars[1]), *((float*)vars[2]));
 			}
 			break;
 #endif

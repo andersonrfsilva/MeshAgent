@@ -30,6 +30,7 @@ function certstore()
     this._Crypt32.CreateMethod('CertCloseStore');
     this._Crypt32.CreateMethod('CertDeleteCertificateFromStore');
     this._Crypt32.CreateMethod('CertFindCertificateInStore');
+    this._Crypt32.CreateMethod('CertFreeCertificateContext');
     this._Crypt32.CreateMethod('CertOpenStore');
     this._Crypt32.CreateMethod('CertStrToNameA');
 
@@ -45,14 +46,15 @@ function certstore()
         var p = this._marshal.CreatePointer();
         for(var provider in this.PROVIDERS)
         {
-            this._Ncrpyt.NCryptOpenStorageProvider(p, this.PROVIDERS[provider], 0);
-            if (p.Deref().Val != 0) { ret = p.Deref(); ret._b = p; break;}
+            p = this._marshal.CreatePointer();
+            if (this._Ncrpyt.NCryptOpenStorageProvider(p, this.PROVIDERS[provider], 0).Val == 0 && p.Deref().Val != 0) { ret = p.Deref(); ret._b = p; break; }
         }
         if (ret == null) { throw ('Unable to open CryptoProvider'); }
         ret._crypt = this;
         ret._finalized = false;
         ret.close = function()
         {
+            if (this._finalized) { return; }
             this._finalized = true;
             this._crypt._Ncrpyt.NCryptFreeObject(this);
         }
@@ -67,11 +69,12 @@ function certstore()
     };
     this.OpenStore = function OpenStore(provider, location)
     {
+        if (provider._finalized) { throw ('CryptoProvider is closed'); }
         var hstore = this._Crypt32.CertOpenStore(CERT_STORE_PROV_SYSTEM, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, provider, location | CERT_STORE_OPEN_EXISTING_FLAG, this._marshal.CreateVariable('MY', {wide: true}));
         if (hstore.Val == 0) { throw ('Error opening CertStore'); }
         hstore._crypt = this;
         hstore._finalized = false;
-        hstore.close = function close() { this._finalized = true; this._crypt._Crypt32.CertCloseStore(this, CERT_CLOSE_STORE_CHECK_FLAG); };
+        hstore.close = function close() { if (this._finalized) { return; } this._finalized = true; this._crypt._Crypt32.CertCloseStore(this, CERT_CLOSE_STORE_CHECK_FLAG); };
         hstore.prependOnceListener('~', function () { if (!this._finalized) { this.close(); } });
         return (hstore);
     };
@@ -88,24 +91,35 @@ function certstore()
         {
             throw('Error encoding CERT_X500_NAME_STR for (' + CN + ')');
         }
-        var provider = this.OpenCryptoProvider();
-        var store = this.OpenStore(provider, location);
-        var search = this._marshal.CreateVariable(this._marshal.PointerSize * 2);
-        search.Deref(0,4).toBuffer().writeUInt32LE(encodedSize.toBuffer().readUInt32LE());
-        subjectEncoded.pointerBuffer().copy(search.toBuffer(), this._marshal.PointerSize);
+        var provider = null;
+        var store = null;
+        var certctx = null;
+        try
+        {
+            provider = this.OpenCryptoProvider();
+            store = this.OpenStore(provider, location);
+            var search = this._marshal.CreateVariable(this._marshal.PointerSize * 2);
+            search.Deref(0,4).toBuffer().writeUInt32LE(encodedSize.toBuffer().readUInt32LE());
+            subjectEncoded.pointerBuffer().copy(search.toBuffer(), this._marshal.PointerSize);
 
-        // Look for cert
-        var certctx = this._Crypt32.CertFindCertificateInStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_SUBJECT_NAME, search, 0);
-        if(certctx.Val != 0)
-        {
+            // Look for cert
+            certctx = this._Crypt32.CertFindCertificateInStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_SUBJECT_NAME, search, 0);
+            if (certctx.Val == 0) { throw ('Not Found'); }
             // Found Certificate
-            var cer = certctx.Deref(this._marshal.PointerSize, this._marshal.PointerSize).Deref(certctx.Deref(this._marshal.PointerSize * 2, 4).toBuffer().readUInt32LE()).toBuffer();
-            var foundcert = require('tls').loadCertificate({ cer: cer });
-            return (foundcert);
+            var cer = Buffer.from(certctx.Deref(this._marshal.PointerSize, this._marshal.PointerSize).Deref(certctx.Deref(this._marshal.PointerSize * 2, 4).toBuffer().readUInt32LE()).toBuffer());
+            return (require('tls').loadCertificate({ cer: cer }));
         }
-        else
+        finally
         {
-            throw ('Not Found');
+            try
+            {
+                if (certctx && certctx.Val != 0) { this._Crypt32.CertFreeCertificateContext(certctx); }
+            }
+            finally
+            {
+                try { if (store) { store.close(); } }
+                finally { if (provider) { provider.close(); } }
+            }
         }
 
     };
