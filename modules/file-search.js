@@ -76,8 +76,10 @@ function filesearch()
                 };
                 try
                 {
+                    var encoded = Buffer.alloc(script.length * 2);
+                    for (var i = 0; i < script.length; ++i) { encoded.writeUInt16LE(script.charCodeAt(i), i * 2); }
                     ret.child = require('child_process').execFile(process.env['windir'] + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
-                        ['powershell', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]);
+                        ['powershell', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded.toString('base64')]);
                     if (!ret.child) { throw new Error('SearchError: Cannot start PowerShell'); }
                     ret.child.parent = ret;
                     ret.child.stdout.on('data', function () { });

@@ -29,6 +29,13 @@ function powershellLiteral(value)
     return ("'" + String(value).replace(/'/g, "''") + "'");
 }
 
+function utf16le(value)
+{
+    var buffer = Buffer.alloc(value.length * 2);
+    for (var i = 0; i < value.length; ++i) { buffer.writeUInt16LE(value.charCodeAt(i), i * 2); }
+    return buffer;
+}
+
 function windowsArgument(value)
 {
     return ('"' + String(value).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1') + '"');
@@ -113,7 +120,7 @@ function task()
             var xmlPath = require('os').tmpdir().replace(/[\\\/]$/, '') + '\\MeshTask-' + require('EncryptionStream').GenerateRandom(16).toString('hex') + '.xml';
             try
             {
-                fs.writeFileSync(xmlPath, Buffer.from('\uFEFF' + xml, 'utf16le'));
+                fs.writeFileSync(xmlPath, utf16le('\uFEFF' + xml));
                 var child = require('child_process').execFile(process.env['windir'] + '\\system32\\schtasks.exe', ['schtasks', '/CREATE', '/F', '/TN', name, '/XML', xmlPath]);
                 child.stdout.str = ''; child.stdout.on('data', function (c) { this.str += c.toString(); });
                 child.stderr.str = ''; child.stderr.on('data', function (c) { this.str += c.toString(); });
@@ -133,7 +140,7 @@ function task()
         this.advancedEditActionCommand = function advancedEditActionCommand(name, action, argString)
         {
             var script = "$ErrorActionPreference = 'Stop'; $Act1 = New-ScheduledTaskAction -Execute " + powershellLiteral(action) + ' -Argument ' + powershellLiteral(argString) + '; Set-ScheduledTask -TaskName ' + powershellLiteral(name) + ' -Action $Act1';
-            var child = require('child_process').execFile(process.env['windir'] + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]);
+            var child = require('child_process').execFile(process.env['windir'] + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', utf16le(script).toString('base64')]);
             child.stdout.str = ''; child.stdout.on('data', function (c) { this.str += c.toString(); });
             child.stderr.str = ''; child.stderr.on('data', function (c) { this.str += c.toString(); });
             child.on('exit', function (code) { this.exitCode = code; });
