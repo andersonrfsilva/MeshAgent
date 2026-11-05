@@ -4033,6 +4033,16 @@ duk_ret_t MeshServer_ConnectEx_AutoProxy(duk_context *ctx)
 	agent = (MeshAgentHostContainer*)duk_get_pointer(ctx, -1);
 	agent->autoproxy_status = 1;
 
+	// Discovery must not replace configuration added while the request was pending.
+	if (ILibSimpleDataStore_Get(agent->masterDb, "WebProxy", NULL, 0) != 0 ||
+		ILibSimpleDataStore_GetEx(agent->masterDb, "ignoreProxyFile", 15, NULL, 0) != 0)
+	{
+		autoproxy_setup[0] = 0;
+		MeshServer_ConnectEx(agent);
+		return(0);
+	}
+	autoproxy_setup[0] = 0;
+
 	if (duk_is_null_or_undefined(ctx, 0))
 	{
 		duk_eval_string_noresult(ctx, "process.stdout.write(' [DIRECT]\\n');");
@@ -4041,14 +4051,13 @@ duk_ret_t MeshServer_ConnectEx_AutoProxy(duk_context *ctx)
 	{
 		char *result = (char*)duk_require_string(ctx, 0);
 		int len = sprintf_s(autoproxy_setup, sizeof(autoproxy_setup), "http://%s", result);
-		if (len > 0)
+		if (len > 0 && (size_t)len < sizeof(autoproxy_setup))
 		{
-			duk_push_sprintf(ctx, "process.stdout.write(' [%s]\\n');", result);
-			duk_peval_noresult(ctx);
-			ILibSimpleDataStore_Cached(agent->masterDb, "WebProxy", 8, autoproxy_setup, len + 1);
+			duk_eval_string_noresult(ctx, "process.stdout.write(' [PROXY]\\n');");
 		}
 		else
 		{
+			autoproxy_setup[0] = 0;
 			duk_eval_string_noresult(ctx, "process.stdout.write(' [ERROR]\\n');");
 		}
 	}
@@ -4087,7 +4096,9 @@ void MeshServer_ConnectEx(MeshAgentHostContainer *agent)
 	len = ILibSimpleDataStore_Get(agent->masterDb, "MeshServer", ILibScratchPad2, sizeof(ILibScratchPad2));
 	if (len == 0) { printf("No MeshCentral settings found, place .msh file with this executable and restart.\r\n"); ILibRemoteLogging_printf(ILibChainGetLogger(agent->chain), ILibRemoteLogging_Modules_Microstack_Generic, ILibRemoteLogging_Flags_VerbosityLevel_1, "agentcore: MeshServer URI not found"); return; }
 
-	if (ILibSimpleDataStore_Get(agent->masterDb, "autoproxy", ILibScratchPad, sizeof(ILibScratchPad)) != 0)
+	if (ILibSimpleDataStore_Get(agent->masterDb, "WebProxy", NULL, 0) == 0 &&
+		ILibSimpleDataStore_GetEx(agent->masterDb, "ignoreProxyFile", 15, NULL, 0) == 0 &&
+		ILibSimpleDataStore_Get(agent->masterDb, "autoproxy", ILibScratchPad, sizeof(ILibScratchPad)) != 0)
 	{
 		if (agent->autoproxy_status == 0)
 		{
@@ -4212,7 +4223,19 @@ void MeshServer_ConnectEx(MeshAgentHostContainer *agent)
 		serverUrlLen = (int)strnlen_s(serverUrl, serverUrlLen);
 	}
 
-	if ((ILibSimpleDataStore_GetEx(agent->masterDb, "ignoreProxyFile", 15, ILibScratchPad, sizeof(ILibScratchPad)) == 0) && ((len = ILibSimpleDataStore_Get(agent->masterDb, "WebProxy", webproxy, sizeof(webproxy))) != 0 || (len = MeshAgent_GetSystemProxy(agent, webproxy, sizeof(webproxy))) != 0))
+	len = 0;
+	if (ILibSimpleDataStore_GetEx(agent->masterDb, "ignoreProxyFile", 15, ILibScratchPad, sizeof(ILibScratchPad)) == 0)
+	{
+		len = ILibSimpleDataStore_Get(agent->masterDb, "WebProxy", webproxy, sizeof(webproxy));
+		if (len == 0 && autoproxy_setup[0] != 0)
+		{
+			// Keep discovery separate from the datastore's explicit WebProxy value.
+			strcpy_s(webproxy, sizeof(webproxy), autoproxy_setup);
+			len = strnlen_s(webproxy, sizeof(webproxy));
+		}
+		if (len == 0) { len = MeshAgent_GetSystemProxy(agent, webproxy, sizeof(webproxy)); }
+	}
+	if (len != 0)
 	{
 		// Proxy was enabled/configured
 		if (agent->triedNoProxy_Index < agent->serverIndex && (agent->proxyServer != NULL || agent->proxyFailed != 0))

@@ -44,7 +44,7 @@ try
 catch (x)
 { }
 
-function getAutoProxyDomain()
+function getAutoProxyConfig()
 {
     var domain = null;
     try
@@ -57,9 +57,21 @@ function getAutoProxyDomain()
         domain = process.argv.getParameter('autoproxy');
     }
 
-    if (domain == null || domain.indexOf('.') < 0) { return (null); }
-    if (domain != null && !domain.startsWith('.')) { domain = '.' + domain; }
-    return (domain);
+    if (domain === 1 || domain === true || domain === '1' || domain === 'true')
+    {
+        return ({ enabled: true, domain: null });
+    }
+    if (typeof domain == 'string')
+    {
+        domain = domain.trim();
+        if (domain.charAt(0) == '.') { domain = domain.substring(1); }
+        if (domain.length > 0 && domain != '0' && domain != '1' && domain != 'false' && domain != 'true' &&
+            /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(domain))
+        {
+            return ({ enabled: true, domain: '.' + domain });
+        }
+    }
+    return ({ enabled: false, domain: null });
 }
 
 function linux_getProxy()
@@ -449,51 +461,145 @@ function posix_proxyCheck(uid, checkAddr)
     return (false);
 }
 
-function windows_getUserRegistryKey()
+function windows_hasPointer(variable, offset)
 {
-    var i;
-    if ((i = require('user-sessions').getProcessOwnerName(process.pid)).tsid == 0)
+    var buffer = variable.toBuffer();
+    // Marshal's Val getter truncates pointers to 32 bits; inspect the complete slot.
+    return (buffer.readUInt32LE(offset) != 0 ||
+        (require('_GenericMarshal').PointerSize == 8 && buffer.readUInt32LE(offset + 4) != 0));
+}
+
+function windows_getProcessIdentity()
+{
+    var marshal = require('_GenericMarshal');
+    var kernel = marshal.CreateNativeProxy('kernel32.dll');
+    var advapi = marshal.CreateNativeProxy('advapi32.dll');
+    kernel.CreateMethod('GetCurrentProcess');
+    kernel.CreateMethod('CloseHandle');
+    kernel.CreateMethod('LocalFree');
+    advapi.CreateMethod('OpenProcessToken');
+    advapi.CreateMethod('GetTokenInformation');
+    advapi.CreateMethod('ConvertSidToStringSidW');
+    var token = marshal.CreatePointer();
+    var sidString = marshal.CreatePointer();
+    sidString.toBuffer().fill(0);
+    var length = marshal.CreateVariable(4);
+    var session = marshal.CreateVariable(4);
+    if (advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, token).Val == 0)
     {
-        // We are a service, so we should check the user that installed the Mesh Agent
+        throw ('Could not query process token');
+    }
+    try
+    {
+        // TokenUser begins with a PSID on both Windows architectures.
+        advapi.GetTokenInformation(token.Deref(), 1, 0, 0, length);
+        var size = length.toBuffer().readUInt32LE();
+        if (size < marshal.PointerSize) { throw ('Could not query token SID'); }
+        var user = marshal.CreateVariable(size);
+        if (advapi.GetTokenInformation(token.Deref(), 1, user, size, length).Val == 0 ||
+            advapi.ConvertSidToStringSidW(user.Deref(), sidString).Val == 0 ||
+            advapi.GetTokenInformation(token.Deref(), 12, session, 4, length).Val == 0)
+        {
+            throw ('Could not query token identity');
+        }
+        return ({ sid: sidString.Deref().Wide2UTF8, tsid: session.toBuffer().readUInt32LE() });
+    }
+    finally
+    {
         try
         {
-            key = require('win-registry').QueryKey(require('win-registry').HKEY.LocalMachine, 'SYSTEM\\CurrentControlSet\\Services\\Mesh Agent', '_InstalledBy');
+            if (windows_hasPointer(sidString, 0)) { kernel.LocalFree(sidString.Deref()); }
         }
-        catch (xx)
+        finally
         {
-            // This info isn't available, so let's try to use the currently logged in user
-            try
-            {
-                key = require('win-registry').usernameToUserKey(require('user-sessions').getUsername(require('user-sessions').consoleUid()));
-            }
-            catch (xxx)
-            {
-                // No users are logged in, so as a last resort, let's try the last logged in user.
-                var entries = require('win-registry').QueryKey(require('win-registry').HKEY.Users);
-                for (i in entries.subkeys)
-                {
-                    if (entries.subkeys[i].split('-').length > 5 && !entries.subkeys[i].endsWith('_Classes'))
-                    {
-                        key = entries.subkeys[i];
-                        break;
-                    }
-                }
-            }
+            kernel.CloseHandle(token.Deref());
         }
     }
-    else
-    {
-        // We are a logged in user
-        key = require('win-registry').usernameToUserKey(i.name);
-    }
-    if (!key) { throw ('Could not determine which user proxy setting to query'); }
-    return (key);
 }
+
+function windows_getWinHttpProxy()
+{
+    var marshal = require('_GenericMarshal');
+    var winhttp = marshal.CreateNativeProxy('winhttp.dll');
+    var kernel = marshal.CreateNativeProxy('kernel32.dll');
+    winhttp.CreateMethod('WinHttpGetDefaultProxyConfiguration');
+    kernel.CreateMethod('GlobalFree');
+    var pointerSize = marshal.PointerSize;
+    // WINHTTP_PROXY_INFO aligns its two LPWSTR fields after the DWORD access type.
+    var info = marshal.CreateVariable(pointerSize == 8 ? 24 : 12);
+    info.toBuffer().fill(0);
+    try
+    {
+        var success = winhttp.WinHttpGetDefaultProxyConfiguration(info).Val;
+        if (success == 0 || info.toBuffer().readUInt32LE() != 3)
+        {
+            return ({ proxy: null, bypass: '' });
+        }
+        var proxy = info.Deref(pointerSize, pointerSize).Deref();
+        var bypass = info.Deref(pointerSize * 2, pointerSize).Deref();
+        return ({
+            proxy: windows_hasPointer(info, pointerSize) ? proxy.Wide2UTF8 : null,
+            bypass: windows_hasPointer(info, pointerSize * 2) ? bypass.Wide2UTF8 : ''
+        });
+    }
+    finally
+    {
+        // WinHTTP owns neither string after return; copy both before releasing them.
+        try
+        {
+            var proxyPointer = info.Deref(pointerSize, pointerSize).Deref();
+            if (windows_hasPointer(info, pointerSize)) { kernel.GlobalFree(proxyPointer); }
+        }
+        finally
+        {
+            var bypassPointer = info.Deref(pointerSize * 2, pointerSize).Deref();
+            if (windows_hasPointer(info, pointerSize * 2)) { kernel.GlobalFree(bypassPointer); }
+        }
+    }
+}
+
+function windows_getProxySource()
+{
+    var none = { proxy: null, bypass: '' };
+    try
+    {
+        var identity = windows_getProcessIdentity();
+        var machine = identity.sid == 'S-1-5-18' || identity.sid == 'S-1-5-19' ||
+            identity.sid == 'S-1-5-20' || identity.tsid == 0;
+        if (!machine)
+        {
+            try { machine = require('util-service-check')() != null; } catch (e) { }
+        }
+        var registry = require('win-registry');
+        var path = 'Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+        var machinePolicy = false;
+        try
+        {
+            machinePolicy = registry.QueryKey(registry.HKEY.LocalMachine,
+                'Software\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', 'ProxySettingsPerUser') === 0;
+        }
+        catch (e) { }
+        if (machine && !machinePolicy) { return (windows_getWinHttpProxy()); }
+        var hive = machinePolicy ? registry.HKEY.LocalMachine : registry.HKEY.CurrentUser;
+        if (registry.QueryKey(hive, path, 'ProxyEnable') != 1) { return (none); }
+        var proxy = registry.QueryKey(hive, path, 'ProxyServer');
+        var bypass = '';
+        try { bypass = registry.QueryKey(hive, path, 'ProxyOverride'); } catch (e) { }
+        return ({ proxy: proxy, bypass: bypass });
+    }
+    catch (e)
+    {
+        // Discovery failure must never fall back to another user's settings.
+        return (none);
+    }
+}
+
+var windows_proxySource = null;
 function windows_proxyCheck(key, checkAddr)
 {
-    if (!key) { key = windows_getUserRegistryKey(); }
-
-    var proxyOverride = require('win-registry').QueryKey(require('win-registry').HKEY.Users, key + '\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', 'ProxyOverride').split(';');
+    // Keep the existing call signature, but never use a caller-supplied user hive.
+    if (windows_proxySource == null) { windows_proxySource = windows_getProxySource(); }
+    var proxyOverride = windows_proxySource.bypass.split(';');
     for(var i in proxyOverride)
     {
         proxyOverride[i] = proxyOverride[i].trim();
@@ -563,33 +669,20 @@ function macos_getProxy()
 
 function windows_getProxy()
 {
-    var isroot = false;
-    var key, value;
-
-    key = windows_getUserRegistryKey();
-    try
-    {
-        if (require('win-registry').QueryKey(require('win-registry').HKEY.Users, key + '\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', 'ProxyEnable') == 1)
-        {
-            // Proxy is enabled
-            return (require('win-registry').QueryKey(require('win-registry').HKEY.Users, key + '\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', 'ProxyServer'));
-        }
-    }
-    catch(e)
-    {
-        throw ('No proxies');
-    }
+    windows_proxySource = windows_getProxySource();
+    if (!windows_proxySource.proxy) { throw ('No proxies'); }
+    return (windows_proxySource.proxy);
 }
 
 function auto_proxy_helper(target)
 {
-    // The first thing we need to do, is disable any existing proxy settings, otherwise we won't be able to find the autoconfig script
-    require('global-tunnel').end();
-
     var promise = require('promise');
 
     var ret = new promise(promise.defaultInit);
     if (!this.enabled) { ret.resolve(null); return (ret); }
+
+    // Disable existing proxy settings only when discovery was explicitly enabled.
+    require('global-tunnel').end();
 
     var wpadip = resolve('wpad' + (this.domain != null ? this.domain : ''));
 
@@ -604,7 +697,12 @@ function auto_proxy_helper(target)
     ret.r.p = ret;
     ret.r.on('response', function (img)
     {
-        if (img.statusCode == 200 && img.headers['Content-Type'] == 'application/x-ns-proxy-autoconfig')
+        var contentType = '';
+        for (var header in img.headers)
+        {
+            if (header.toLowerCase() == 'content-type') { contentType = String(img.headers[header]); break; }
+        }
+        if (img.statusCode == 200 && contentType.split(';')[0].trim().toLowerCase() == 'application/x-ns-proxy-autoconfig')
         {
             img.wpad = '';
             this.i = img;
@@ -643,7 +741,7 @@ switch (process.platform)
         break;
 }
 module.exports.autoHelper = auto_proxy_helper;
-module.exports.domain = getAutoProxyDomain();
+module.exports.domain = getAutoProxyConfig().domain;
 
 Object.defineProperty(module.exports, 'auto',
     {
@@ -665,20 +763,6 @@ Object.defineProperty(module.exports, 'enabled',
     {
         get: function ()
         {
-            var domain = null;
-            try
-            {
-                domain = _MSH().autoproxy;
-            }
-            catch (e) { }
-            if (domain == null)
-            {
-                domain = process.argv.getParameter('autoproxy');
-            }
-            if (domain != null)
-            {
-                if (domain.indexOf('.') >= 0) { domain = 1; }
-            }
-            return (domain == 1 || domain == '"1"');
+            return (getAutoProxyConfig().enabled);
         }
     })
