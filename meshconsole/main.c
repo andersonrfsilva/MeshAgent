@@ -46,6 +46,24 @@ char __agentExecPath[1024] = { 0 };
 #include <unistd.h>
 #endif
 
+static int Console_ParseAddress(const char *text, uint64_t *address)
+{
+	uint64_t value = 0, maximum = (uint64_t)(uintptr_t)-1;
+	unsigned int digit;
+	if (text == NULL || text[0] != '0' || text[1] != 'x' || text[2] == 0) { return 0; }
+	for (text += 2; *text != 0; ++text)
+	{
+		if (*text >= '0' && *text <= '9') { digit = *text - '0'; }
+		else if (*text >= 'a' && *text <= 'f') { digit = *text - 'a' + 10; }
+		else if (*text >= 'A' && *text <= 'F') { digit = *text - 'A' + 10; }
+		else { return 0; }
+		if (value > (maximum - digit) / 16) { return 0; }
+		value = value * 16 + digit;
+	}
+	*address = value;
+	return 1;
+}
+
 
 #ifdef WIN32
 BOOL CtrlHandler(DWORD fdwCtrlType)
@@ -360,18 +378,17 @@ char* crashMemory = ILib_POSIX_InstallCrashHandler(argv[0]);
 	}
 #endif
 
-	if (argc > 2 && strcasecmp(argv[1], "-faddr") == 0)
+	if (argc > 1 && strcasecmp(argv[1], "-faddr") == 0)
 	{
-#if !defined(WIN32)
-		uint64_t addrOffset = 0;
-		sscanf(argv[2] + 2, "%016"PRIx64, &addrOffset);
-#elif defined(WIN64)
-		uint64_t addrOffset = 0;
-		sscanf_s(argv[2] + 2, "%016llx", &addrOffset);
-#else
-		uint32_t addrOffset = 0;
-		sscanf_s(argv[2] + 2, "%x", &addrOffset);
+		uint64_t addrOffset;
+		if (argc != 3 || !Console_ParseAddress(argv[2], &addrOffset))
+		{
+			fprintf(stderr, "Usage: -faddr 0x<hex-address>\n");
+#ifdef WIN32
+			wmain_free(argv);
 #endif
+			return 1;
+		}
 
 		ILibChain_DebugOffset(ILibScratchPad, sizeof(ILibScratchPad), (uint64_t)addrOffset);
 		printf("%s", ILibScratchPad);

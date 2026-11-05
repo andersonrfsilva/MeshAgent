@@ -270,6 +270,7 @@ typedef struct MeshAgentHostContainer
 	int autoproxy_status;
 #if defined(_WINSERVICE)
 	int runningAsConsole;
+	void (*serviceReady)(struct MeshAgentHostContainer *agent);
 #endif
 }MeshAgentHostContainer;
 

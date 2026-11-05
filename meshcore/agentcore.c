@@ -2201,9 +2201,18 @@ End Mesh Agent Duktape Abstraction
 // !!!WARNING!!!: The result of this method is stored in ILibScratchPad2
 char* MeshAgent_MakeAbsolutePathEx(char *basePath, char *localPath, int escapeBackSlash)
 {
-	MeshAgentHostContainer *agent = ILibMemory_CanaryOK(basePath) ? ((MeshAgentHostContainer**)ILibMemory_Extra(basePath))[0] : NULL;
-	size_t basePathLen = strnlen_s(basePath, sizeof(ILibScratchPad2) - 4);
+	MeshAgentHostContainer *agent;
+	size_t basePathLen;
 	size_t len;
+#ifdef WIN32
+	if (basePath == NULL || localPath == NULL || strnlen_s(basePath, sizeof(ILibScratchPad2)) >= sizeof(ILibScratchPad2))
+	{
+		ILibScratchPad2[0] = 0;
+		return ILibScratchPad2;
+	}
+#endif
+	agent = ILibMemory_CanaryOK(basePath) ? ((MeshAgentHostContainer**)ILibMemory_Extra(basePath))[0] : NULL;
+	basePathLen = strnlen_s(basePath, sizeof(ILibScratchPad2) - 4);
 
 	if (agent != NULL && agent->configPathUsesCWD != 0)
 	{
@@ -2228,8 +2237,16 @@ char* MeshAgent_MakeAbsolutePathEx(char *basePath, char *localPath, int escapeBa
 #ifndef WIN32
 		sprintf_s(ILibScratchPad2 + len, sizeof(ILibScratchPad2) - len, "%s", localPath);
 #else
-		int i = ILibString_LastIndexOf(ILibScratchPad2, len, ".", 1);
-		sprintf_s(ILibScratchPad2 + i, sizeof(ILibScratchPad2) - i, "%s", localPath);
+		size_t component = len, extension = len, localLen = strlen(localPath);
+		while (component > 0 && ILibScratchPad2[component - 1] != '\\' && ILibScratchPad2[component - 1] != '/') { --component; }
+		while (extension > component && ILibScratchPad2[extension - 1] != '.') { --extension; }
+		extension = extension > component ? extension - 1 : len;
+		if (localLen >= sizeof(ILibScratchPad2) - extension)
+		{
+			ILibScratchPad2[0] = 0;
+			return ILibScratchPad2;
+		}
+		memcpy(ILibScratchPad2 + extension, localPath, localLen + 1);
 #endif
 	}
 	else
@@ -4998,6 +5015,19 @@ void MeshAgent_Agent_SemaphoreTrack_Sink(char *source, void *user, int init)
 	printf("[%d] SEM_%s: %s\n", init == 0 ? (--MeshAgent_Agent_SemaphoreTrack_Counter) : (++MeshAgent_Agent_SemaphoreTrack_Counter), init == 0 ? "DESTROY" : "INIT", source);
 }
 
+#if defined(_WINSERVICE)
+static void MeshAgent_ServiceInitialized(MeshAgentHostContainer *agentHost)
+{
+	if (agentHost->serviceReady != NULL)
+	{
+		void (*ready)(MeshAgentHostContainer*) = agentHost->serviceReady;
+		agentHost->serviceReady = NULL;
+		ILIBLOGMESSSAGE("SERVICE_INIT_COMPLETE");
+		ready(agentHost);
+	}
+}
+#endif
+
 int MeshAgent_AgentMode(MeshAgentHostContainer *agentHost, int paramLen, char **param, int parseCommands)
 {
 	int resetNodeId = 0;
@@ -5832,13 +5862,17 @@ int MeshAgent_AgentMode(MeshAgentHostContainer *agentHost, int paramLen, char **
 
 			// Multicast socket on fixed port, will receive multicast from the server.
 			agentHost->multicastDiscovery = ILibMulticastSocket_Create(agentHost->chain, SERVER_DISCOVERY_BUFFER_SIZE, MESH_AGENT_PORT, &multicastAddr4, &multicastAddr6, UDPSocket_OnData, agentHost, 1);
-			if (agentHost->multicastDiscovery == NULL) { ILIBMARKPOSITION(219); return 1; }
+			if (agentHost->multicastDiscovery == NULL) { ILIBMARKPOSITION(219); goto initialized; }
 
 			// Multicast socket on a random port, used to multicast to the server and receive server unicast responses.
 			agentHost->multicastDiscovery2 = ILibMulticastSocket_Create(agentHost->chain, SERVER_DISCOVERY_BUFFER_SIZE, 0, &multicastAddr4, &multicastAddr6, UDPSocket_OnData, agentHost, 1);
-			if (agentHost->multicastDiscovery2 == NULL) { ILIBMARKPOSITION(219); return 1; }
+			if (agentHost->multicastDiscovery2 == NULL) { ILIBMARKPOSITION(219); goto initialized; }
 		}
 
+	initialized:
+#if defined(_WINSERVICE)
+		MeshAgent_ServiceInitialized(agentHost);
+#endif
 		return 1;
 	}
 	return 0;
