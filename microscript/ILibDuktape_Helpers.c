@@ -1105,7 +1105,7 @@ void* ILibDuktape_Immediate(duk_context *ctx, void ** args, int argsLen, ILibDuk
 	duk_push_pointer(ctx, callback);									// [setImmediate][this][func][userFunc]
 	duk_push_array(ctx);												// [setImmediate][this][func][userFunc][array]
 
-	while (args != NULL && args[i] != NULL && i < argsLen)
+	while (args != NULL && i < argsLen && args[i] != NULL)
 	{
 		duk_get_prop_string(ctx, -1, "push");							// [setImmediate][this][func][userFunc][array][push]
 		duk_dup(ctx, -2);												// [setImmediate][this][func][userFunc][array][push][this]
@@ -1160,7 +1160,7 @@ void* ILibDuktape_Interval(duk_context *ctx, void **args, int argsLen, int delay
 	duk_push_pointer(ctx, callback);									// [setInterval][this][func][delay][userFunc]
 	duk_push_array(ctx);												// [setInterval][this][func][delay][userFunc][array]
 
-	while (args[i] != NULL && i < argsLen)
+	while (args != NULL && i < argsLen && args[i] != NULL)
 	{
 		duk_get_prop_string(ctx, -1, "push");							// [setInterval][this][func][delay][userFunc][array][push]
 		duk_dup(ctx, -2);												// [setInterval][this][func][delay][userFunc][array][push][this]
