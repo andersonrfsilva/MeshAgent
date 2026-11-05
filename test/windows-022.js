@@ -5,7 +5,7 @@
     var childProcess = require('child_process');
     var marshal = require('_GenericMarshal');
     var kernel = marshal.CreateNativeProxy('kernel32.dll');
-    var methods = ['Sleep', 'GetStdHandle', 'ReadFile', 'GetCurrentProcess', 'GetProcessHandleCount', 'CreateEventW', 'SetHandleInformation', 'GetHandleInformation', 'CloseHandle'];
+    var methods = ['Sleep', 'GetStdHandle', 'ReadFile', 'GetCurrentProcess', 'GetProcessHandleCount', 'CreateEventW', 'SetHandleInformation', 'SetEvent', 'WaitForSingleObject', 'CloseHandle'];
     methods.forEach(function (name) { kernel.CreateMethod(name); });
     var size = 1048576;
     var config = global.windows022 || {};
@@ -56,9 +56,8 @@
         }
         else if (config.fixture === 'inheritance')
         {
-            var flags = marshal.CreateVariable(4);
-            assert(kernel.GetHandleInformation(config.handle, flags).Val === 0, 'unrelated event inherited');
-            console.log('NO INHERITANCE');
+            kernel.SetEvent(config.handle);
+            console.log('EVENT PROBED');
         }
         else if (config.fixture === 'idle')
         {
@@ -127,8 +126,10 @@
             assert(kernel.SetHandleInformation(event, 1, 1).Val !== 0, 'SetHandleInformation');
             collect(spawn('inheritance', {}, [], { handle: event.Val }), function (text)
             {
+                // Handle numbers can be reused in the child; test the parent's kernel object instead.
+                assert(kernel.WaitForSingleObject(event, 0).Val === 258, 'unrelated event inherited');
                 kernel.CloseHandle(event);
-                assert(text.indexOf('NO INHERITANCE') >= 0, 'inheritance fixture');
+                assert(text.indexOf('EVENT PROBED') >= 0, 'inheritance fixture');
                 var marker = 'C:/build/ma-022/ma-022-marker.txt';
                 fs.writeFileSync(marker, '');
                 collect(spawn('marker', {}, [], { marker: marker }), function ()
