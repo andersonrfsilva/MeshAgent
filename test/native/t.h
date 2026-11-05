@@ -24,5 +24,6 @@ extern int failures;
 } while (0)
 
 void test_datastore(void);
+void test_microstack_fixes(void);
 
 #endif
