@@ -1227,7 +1227,7 @@ int ILibWebServer_Digest_IsCorrectRealmAndNonce(struct ILibWebServer_Session *se
 	int userRealmLen;
 	char* nonce = NULL;
 	char* opaque = NULL;
-	int opaqueLen, nonceLen;
+	int opaqueLen, nonceLen = 0;
 	long long current;
 	char expiration[8];
 	char calculatedNonce[33];
@@ -1254,7 +1254,7 @@ int ILibWebServer_Digest_IsCorrectRealmAndNonce(struct ILibWebServer_Session *se
 		if (((long long*)expiration)[0] < current) { return 0; } // Opaque Block Expired
 
 		ILibWebServer_Digest_CalculateNonce(session, ((long long*)expiration)[0], calculatedNonce);
-		return((nonceLen == 32 && strncmp(nonce, calculatedNonce, 32)) == 0 ? 1 : 0);
+		return((nonce != NULL && nonceLen == 32 && strncmp(nonce, calculatedNonce, 32) == 0) ? 1 : 0);
 	}
 	else
 	{
@@ -1341,11 +1341,48 @@ ILibExportMethod int ILibWebServer_Digest_ValidatePassword(struct ILibWebServer_
 	MD5_Final((unsigned char*)val, &mctx);
 	util_tohex_lower(val, 16, result3);
 
-	retVal = (responseLen == 32 && strncmp(result3, response, 32)) == 0 ? 1 : 0;
+	retVal = (responseLen == 32 && strncmp(result3, response, 32) == 0) ? 1 : 0;
 	// if (retVal == 0) { ILibWebServer_Digest_SendUnauthorized(session, realm, strlen(realm)); }
 
 	return retVal;
 }
+
+#ifdef ILIB_NATIVE_TESTS
+// Native test fixtures: build a session that carries a parsed request header, without a server or socket.
+ILibWebServer_Session* ILibWebServer_NativeTest_CreateSession(const char* method, const char* authorization)
+{
+	ILibWebServer_Session* session = (ILibWebServer_Session*)calloc(1, ILibMemory_WEBSERVERSESSION_CONTAINERSIZE);
+	struct packetheader* hdr = ILibCreateEmptyPacket();
+	size_t methodLen = strlen(method);
+	void** wcdo;
+	size_t i;
+
+	if (session == NULL || hdr == NULL) { ILIBCRITICALEXIT(254); }
+	hdr->Directive = (char*)malloc(methodLen + 1);
+	memcpy(hdr->Directive, method, methodLen + 1);
+	hdr->DirectiveLength = methodLen;
+	if (authorization != NULL) { ILibAddHeaderLine(hdr, "Authorization", 13, authorization, strlen(authorization)); }
+
+	// ILibWebClientDataObject is private to ILibWebClient.c, and only its header member is read through the
+	// canary-checked accessor. Fill a generously sized object with the header pointer so that member holds it.
+	wcdo = (void**)ILibMemory_Init(malloc(ILibMemory_Init_Size(4096, 0)), 4096, 0, ILibMemory_Types_HEAP);
+	for (i = 0; i < 4096 / sizeof(void*); ++i) { wcdo[i] = hdr; }
+
+	ILibWebServer_Session_GetSystemData(session)->WebClientDataObject = wcdo;
+	return session;
+}
+
+void ILibWebServer_NativeTest_DestroySession(ILibWebServer_Session* session)
+{
+	ILibWebServer_Session_SystemData* sd = ILibWebServer_Session_GetSystemData(session);
+	struct packetheader* hdr = ILibWebClient_GetHeaderFromDataObject(sd->WebClientDataObject);
+
+	if (sd->DigestTable != NULL) { ILibDestroyHashTree(sd->DigestTable); }
+	if (hdr != NULL) { ILibDestructPacket(hdr); }
+	free(ILibMemory_RawPtr(sd->WebClientDataObject));
+	free(session);
+}
+#endif
 
 ILibTransport_DoneState ILibWebServer_WebSocket_TransportSend(void *transport, char* buffer, int bufferLength, ILibTransport_MemoryOwnership ownership, ILibTransport_DoneState done)
 {
