@@ -95,6 +95,8 @@ TEST(test_xml_malformed)
 	ILibDestructXMLNodeList(parse_xml_exact("<!--x", 5));
 }
 
+void test_serverid(void);
+
 int main(void)
 {
 	test_parse_string_split();
@@ -102,6 +104,7 @@ int main(void)
 	test_base64_roundtrip();
 	test_xml_malformed();
 	test_datastore();
+	test_serverid();
 
 	if (failures != 0) { printf("%d check(s) failed\n", failures); }
 	return failures == 0 ? 0 : 1;

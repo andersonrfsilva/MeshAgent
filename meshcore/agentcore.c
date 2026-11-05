@@ -22,6 +22,7 @@ limitations under the License.
 #include "wincrypto.h"
 #include <shellscalingapi.h>
 #include <process.h>
+#include "serverid_match.h"
 #endif
 
 #include "agentcore.h"
@@ -4327,7 +4328,7 @@ void MeshServer_ConnectEx(MeshAgentHostContainer *agent)
 #ifdef WIN32
 	if (agent->ID_LOCK[0] != 0)
 	{
-		if (f->datalength > sizeof(agent->ID_LOCK) || (strnlen_s(agent->ID_LOCK, sizeof(agent->ID_LOCK)) != f->datalength && strncasecmp(agent->ID_LOCK, f->data, f->datalength) != 0))
+		if (!MeshAgent_ServerIdMatches(agent->ID_LOCK, sizeof(agent->ID_LOCK), f->data, f->datalength))
 		{
 			printf("agentcore: ServerID Lock: ServerID MISMATCH for: %s\n", host);
 			free(host); free(path);
