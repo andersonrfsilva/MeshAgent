@@ -85,6 +85,69 @@ Object.defineProperty(Array.prototype, 'getParameterIndex',
 var promise = require('promise');
 var localmode = true;
 var debugmode = false;
+var results = null;
+var jsonPath = null;
+var finished = false;
+var stepFailureRecorded = false;
+
+// Prints the totals, writes the --json report and exits with 1 if any row failed.
+function exitWithSummary()
+{
+    var s, i;
+    s = results.summary();
+    if (jsonPath != null)
+    {
+        try { require('fs').writeFileSync(jsonPath, JSON.stringify(s, null, 1)); }
+        catch (e)
+        {
+            results.record('report-write', false, 'Unable to write ' + jsonPath + ': ' + e);
+            s = results.summary();
+        }
+    }
+    for (i = 0; i < s.results.length; ++i)
+    {
+        if (!s.results[i].ok) { console.log('FAILED: ' + s.results[i].name + (s.results[i].detail != '' ? ' (' + s.results[i].detail + ')' : '')); }
+    }
+    console.log('Self-test results: ' + s.total + ' total, ' + s.passed + ' passed, ' + s.failures + ' failed');
+    process._exit(s.exitCode);
+}
+function startupFail(name, detail)
+{
+    results.record(name, false, detail);
+    exitWithSummary();
+}
+// Runs one test and records exactly one row for it. A string result starting with 'not supported' is kept as the row detail.
+function runStep(name, fn)
+{
+    var out = new promise(function (r, j) { this._res = r; this._rej = j; });
+    var p;
+    try { p = fn(); }
+    catch (e)
+    {
+        p = new promise(function (r, j) { this._res = r; this._rej = j; });
+        p._rej(e);
+    }
+    p.then(function (v)
+    {
+        results.record(name, true, (typeof (v) == 'string' && v.indexOf('not supported') == 0) ? v : '');
+        out._res(v);
+    }, function (e)
+    {
+        stepFailureRecorded = true;
+        results.record(name, false, String(e).trim());
+        out._rej(e);
+    });
+    return (out);
+}
+// Single exit point: restores the core (see completed()) and then exits with the recorded result.
+function finish()
+{
+    if (finished) { return; }
+    finished = true;
+    try { completed(); }
+    catch (e) { results.record('cleanup', false, String(e)); }
+    exitWithSummary();
+}
 
 function agentConnect(test, ipcPath)
 {
@@ -195,6 +258,24 @@ function start()
     var servicename = process.argv.getParameter('serviceName');
     var ipcPath = null;
     var svc = null;
+    var jsonArg;
+
+    try
+    {
+        results = require('selftest-results')();
+        jsonArg = require('selftest-results').parseJsonPath(process.argv);
+    }
+    catch (x)
+    {
+        console.log('   -> Unable to load selftest-results.js (copy it beside the agent): ' + x);
+        process._exit(1);
+    }
+    jsonPath = jsonArg.path;
+    if (jsonArg.error != null)
+    {
+        console.log('   -> ' + jsonArg.error);
+        startupFail('arguments', jsonArg.error);
+    }
     debugmode = process.argv.getParameter('debugMode', false);
 
     if (servicename != null)
@@ -205,14 +286,14 @@ function start()
             if (!svc.isRunning())
             {
                 console.log('      -> Agent: ' + servicename + ' is not running');
-                process._exit();
+                startupFail('service', 'Agent: ' + servicename + ' is not running');
             }
 
         }
         catch (e)
         {
             console.log('      -> Agent: ' + servicename + ' not found');
-            process._exit();
+            startupFail('service', 'Agent: ' + servicename + ' not found');
         }
 
 
@@ -229,7 +310,7 @@ function start()
             catch (e)
             {
                 console.log('      -> Count not determine NodeID for Agent: ' + servicename);
-                process._exit();
+                startupFail('service', 'Could not determine NodeID for Agent: ' + servicename);
             }
         }
         else
@@ -259,7 +340,7 @@ function start()
         catch(e)
         {
             console.log('      -> ERROR........................[FAILED]');
-            process._exit();
+            startupFail('agent connection', 'Unable to connect to the agent IPC: ' + e);
         }
 
         this.toAgent = function remote_toAgent(inner)
@@ -287,44 +368,44 @@ function start()
         var iterations = process.argv.getParameter('cycleCount', 20);
         console.log('Core Dump Test Mode, ' + iterations + ' cycles');
 
-        DumpOnlyTest(iterations)
-            .then(function () { return (completed()); })
+        runStep('core dump cycles', function () { return (DumpOnlyTest(iterations)); })
             .then(function ()
             {
                 console.log('End of Self Test');
-                process._exit();
+                finish();
             })
             .catch(function (v)
             {
                 console.log(v);
-                process._exit();
+                if (!stepFailureRecorded) { results.record('self test', false, String(v)); }
+                finish();
             });
     }
     else
     {
-        coreInfo()
-            .then(function () { return (testLMS()); })
-            .then(function () { return (testConsoleHelp()); })
-            .then(function () { return (testCPUInfo()); })
-            .then(function () { return (WebRTC_Test()); })
-            .then(function () { return (testDialogBox_UTF8()); })
-            .then(function () { return (testTunnel()); })
-            .then(function () { return (testTerminal()); })
-            .then(function () { return (testKVM()); })
-            .then(function () { return (testFileUpload()); })
-            .then(function () { return (testFileDownload()); })
-            .then(function () { return (testCoreDump()); })
-            .then(function () { return (testServiceRestart()); })
-            .then(function () { return (completed()); })
+        runStep('core info', coreInfo)
+            .then(function () { return (runStep('lms', testLMS)); })
+            .then(function () { return (runStep('console help', testConsoleHelp)); })
+            .then(function () { return (runStep('cpu info', testCPUInfo)); })
+            .then(function () { return (runStep('webrtc', WebRTC_Test)); })
+            .then(function () { return (runStep('dialog box', testDialogBox_UTF8)); })
+            .then(function () { return (runStep('tunnel', testTunnel)); })
+            .then(function () { return (runStep('terminal', testTerminal)); })
+            .then(function () { return (runStep('kvm', testKVM)); })
+            .then(function () { return (runStep('file upload', testFileUpload)); })
+            .then(function () { return (runStep('file download', testFileDownload)); })
+            .then(function () { return (runStep('core dump', testCoreDump)); })
+            .then(function () { return (runStep('service restart', testServiceRestart)); })
             .then(function ()
             {
                 console.log('End of Self Test');
-                process._exit();
+                finish();
             })
             .catch(function (v)
             {
                 console.log(v);
-                process._exit();
+                if (!stepFailureRecorded) { results.record('self test', false, String(v)); }
+                finish();
             });
     }
 }
@@ -507,7 +588,7 @@ function testLMS()
     if (!this.amtsupport)
     {
         console.log('         -> Testing LMS...................[N/A]');
-        ret._res();
+        ret._res('not supported: AMT not available');
     }
     else
     {
@@ -668,7 +749,7 @@ function testServiceRestart()
 
     if (localmode)
     {
-        ret._res();
+        ret._res('not supported: requires a connected agent');
         return (ret);
     }
     console.log('   => Service Restart Test');
@@ -711,7 +792,7 @@ function testCoreDump()
 
     if (localmode)
     {
-        ret._res();
+        ret._res('not supported: requires a connected agent');
         return (ret);
     }
     console.log('   => Mesh Core Dump Test');
@@ -993,7 +1074,7 @@ function testKVM()
             if (val == false)
             {
                 console.log('   => KVM Test............................[X11 NOT DETECTED]');
-                ret._res();
+                ret._res('not supported: X11 not detected');
                 return (ret);
             }
         }
@@ -1007,7 +1088,7 @@ function testKVM()
             {
                 // KVM Support detected
                 console.log('   => KVM Test............................[X11 NOT DETECTED]');
-                ret._res();
+                ret._res('not supported: X11 not detected');
                 return (ret);
             }
         }
@@ -1016,7 +1097,7 @@ function testKVM()
     {
         // KVM Support not compiled into agent
         console.log('   => KVM Test............................[NOT SUPPORTED]');
-        ret._res();
+        ret._res('not supported: KVM not compiled into the agent');
         return (ret);
     }
     console.log('   => KVM Test');
@@ -1182,14 +1263,14 @@ function testDialogBox_UTF8()
     switch(process.platform)
     {
         default:
-            ret._res();
+            ret._res('not supported: message box on ' + process.platform);
             break;
         case 'linux':
         case 'freebsd':
             if (!require('message-box').kdialog && ((require('message-box').zenity == null) || (!require('message-box').zenity.extra)))
             {
                 console.log('   => Dialog Test.........................[N/A]');
-                ret._res();
+                ret._res('not supported: no message box available');
             }
             process.stdout.write('   => Dialog Test... Press any button...');
             var r = require('message-box').create('示例標題 (Example Title)', '示例標題 (Example Caption)', 10, ['按鈕_1', '按鈕_2']);
