@@ -19,11 +19,18 @@ var GM = require('_GenericMarshal');
 const CLSID_WbemAdministrativeLocator = '{CB8555CC-9128-11D1-AD9B-00C04FD8FDFF}';
 const IID_WbemLocator = '{dc12a687-737f-11cf-884d-00aa004b2e24}';
 const WBEM_FLAG_BIDIRECTIONAL = 0;
-const WBEM_INFINITE = -1;
+const WBEM_FLAG_RETURN_IMMEDIATELY = 0x10;
+const WBEM_FLAG_FORWARD_ONLY = 0x20;
+const WBEM_S_FALSE = 1;
+const WBEM_S_TIMEDOUT = 0x40004;
 const WBEM_FLAG_ALWAYS = 0;
 const E_NOINTERFACE = 0x80004002;
 var OleAut32 = GM.CreateNativeProxy('OleAut32.dll');
 OleAut32.CreateMethod('SafeArrayAccessData');
+OleAut32.CreateMethod('SafeArrayUnaccessData');
+OleAut32.CreateMethod('SafeArrayDestroy');
+OleAut32.CreateMethod('VariantInit');
+OleAut32.CreateMethod('VariantClear');
 
 var wmi_handlers = {};
 
@@ -241,17 +248,27 @@ function enumerateProperties(j, fields)
     else
     {
         nme = GM.CreatePointer();
-        j.funcs.GetNames(j.Deref(), 0, WBEM_FLAG_ALWAYS, 0, nme);
-        len = nme.Deref().Deref(GM.PointerSize == 8 ? 24 : 16, 4).toBuffer().readUInt32LE();
-        nn = GM.CreatePointer();
-        OleAut32.SafeArrayAccessData(nme.Deref(), nn);
-
-
-        for (var i = 0; i < len; ++i)
+        var namesAccessed = false;
+        try
         {
-            var propName = nn.Deref().increment(i * GM.PointerSize).Deref().Wide2UTF8;
-            if (propName.length === 0) { continue; }
-            properties.push(propName);
+            var namesResult = j.funcs.GetNames(j.Deref(), 0, WBEM_FLAG_ALWAYS, 0, nme);
+            if (namesResult.Val != 0) { throw ('IWbemClassObject::GetNames failed ' + namesResult.Val); }
+            len = nme.Deref().Deref(GM.PointerSize == 8 ? 24 : 16, 4).toBuffer().readUInt32LE();
+            nn = GM.CreatePointer();
+            namesResult = OleAut32.SafeArrayAccessData(nme.Deref(), nn);
+            if (namesResult.Val != 0) { throw ('SafeArrayAccessData failed ' + namesResult.Val); }
+            namesAccessed = true;
+            for (var i = 0; i < len; ++i)
+            {
+                var propName = nn.Deref().increment(i * GM.PointerSize).Deref().Wide2UTF8;
+                if (propName.length === 0) { continue; }
+                properties.push(propName);
+            }
+        }
+        finally
+        {
+            if (namesAccessed) { OleAut32.SafeArrayUnaccessData(nme.Deref()); }
+            if (nme.Deref().Val != 0) { OleAut32.SafeArrayDestroy(nme.Deref()); }
         }
     }
 
@@ -259,6 +276,10 @@ function enumerateProperties(j, fields)
     for (var i = 0; i < properties.length; ++i)
     {
         var tmp1 = GM.CreateVariable(24);
+        OleAut32.VariantInit(tmp1);
+        var accessedArray = null;
+        try
+        {
         if (j.funcs.Get(j.Deref(), GM.CreateVariable(properties[i], { wide: true }), 0, tmp1, 0, 0).Val == 0)
         {
             //
@@ -276,7 +297,9 @@ function enumerateProperties(j, fields)
                 var safeArray = tmp1.Deref(8, GM.PointerSize).Deref();
                 var arrayLength = safeArray.Deref(GM.PointerSize == 8 ? 24 : 16, 4).toBuffer().readUInt32LE();
                 var arrayData = GM.CreatePointer();
-                OleAut32.SafeArrayAccessData(safeArray, arrayData);
+                var accessResult = OleAut32.SafeArrayAccessData(safeArray, arrayData);
+                if (accessResult.Val != 0) { throw ('SafeArrayAccessData failed ' + accessResult.Val); }
+                accessedArray = safeArray;
                 
                 var arrayValues = [];
                 for (var k = 0; k < arrayLength; ++k)
@@ -360,6 +383,12 @@ function enumerateProperties(j, fields)
                 }
             }
         }
+        }
+        finally
+        {
+            if (accessedArray) { OleAut32.SafeArrayUnaccessData(accessedArray); }
+            OleAut32.VariantClear(tmp1);
+        }
     }
 
     return (values);
@@ -403,33 +432,66 @@ function query(resourceString, queryString, fields)
     var language = GM.CreateVariable("WQL", { wide: true });
     var query = GM.CreateVariable(queryString, { wide: true });
     var results = GM.CreatePointer();
-
-    // Connect the locator connection for WMI
-    var locator = require('win-com').createInstance(require('win-com').CLSIDFromString(CLSID_WbemAdministrativeLocator), require('win-com').IID_IUnknown);
-    locator.funcs = require('win-com').marshalFunctions(locator, LocatorFunctions);
-    var services = require('_GenericMarshal').CreatePointer();
-    if (locator.funcs.ConnectToServer(locator, resource, 0, 0, 0, 0, 0, 0, services).Val != 0) { throw ('Error calling ConnectToService'); }
-
-    // Execute the Query
-    services.funcs = require('win-com').marshalFunctions(services.Deref(), ServiceFunctions);
-    if (services.funcs.ExecQuery(services.Deref(), language, query, WBEM_FLAG_BIDIRECTIONAL, 0, results).Val != 0) { throw ('Error in Query'); }
-
-    results.funcs = require('win-com').marshalFunctions(results.Deref(), ResultsFunctions);
-    var returnedCount = GM.CreateVariable(8);
-    var result = GM.CreatePointer();
+    var services = GM.CreatePointer();
+    var locator = null;
     var ret = [];
-
-    // Enumerate the results
-    while (results.funcs.Next(results.Deref(), WBEM_INFINITE, 1, result, returnedCount).Val == 0)
+    var unknown = ['QueryInterface', 'AddRef', 'Release'];
+    try
     {
-        ret.push(enumerateProperties(result, fields));
+        // Connect the locator connection for WMI
+        locator = require('win-com').createInstance(require('win-com').CLSIDFromString(CLSID_WbemAdministrativeLocator), require('win-com').IID_IUnknown);
+        locator.funcs = require('win-com').marshalFunctions(locator, LocatorFunctions);
+        var hr = locator.funcs.ConnectToServer(locator, resource, 0, 0, 0, 0, 0, 0, services);
+        if (hr.Val != 0) { throw ('IWbemLocator::ConnectToServer failed ' + hr.Val); }
+
+        // Execute the Query
+        services.funcs = require('win-com').marshalFunctions(services.Deref(), ServiceFunctions);
+        hr = services.funcs.ExecQuery(services.Deref(), language, query, WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY, 0, results);
+        if (hr.Val != 0) { throw ('IWbemServices::ExecQuery failed ' + hr.Val); }
+
+        results.funcs = require('win-com').marshalFunctions(results.Deref(), ResultsFunctions);
+        var returnedCount = GM.CreateVariable(4);
+        var deadline = Date.now() + 10000;
+
+        // Enumerate the results
+        while (true)
+        {
+            var remaining = deadline - Date.now();
+            if (remaining <= 0) { throw ('WMI enumeration timed out'); }
+            var result = GM.CreatePointer();
+            returnedCount.toBuffer().writeUInt32LE(0);
+            try
+            {
+                hr = results.funcs.Next(results.Deref(), Math.min(1000, remaining), 1, result, returnedCount);
+                var count = returnedCount.toBuffer().readUInt32LE();
+                if (hr.Val != 0 && hr.Val != WBEM_S_FALSE && hr.Val != WBEM_S_TIMEDOUT)
+                {
+                    throw ('IEnumWbemClassObject::Next failed ' + hr.Val);
+                }
+                if (count > 1 || (count == 1 && result.Deref().Val == 0))
+                {
+                    throw ('IEnumWbemClassObject::Next returned invalid count');
+                }
+                if (count == 1) { ret.push(enumerateProperties(result, fields)); }
+                if (hr.Val == WBEM_S_FALSE) { return ret; }
+                if (Date.now() >= deadline) { throw ('WMI enumeration timed out'); }
+                if (hr.Val == 0 && count == 0) { throw ('IEnumWbemClassObject::Next returned no result'); }
+            }
+            finally
+            {
+                if (result.Deref().Val != 0)
+                {
+                    require('win-com').marshalFunctions(result.Deref(), unknown).Release(result.Deref());
+                }
+            }
+        }
     }
-
-    results.funcs.Release(results.Deref());
-    services.funcs.Release(services.Deref());
-    locator.funcs.Release(locator);
-
-    return (ret);
+    finally
+    {
+        if (results.Deref().Val != 0) { require('win-com').marshalFunctions(results.Deref(), unknown).Release(results.Deref()); }
+        if (services.Deref().Val != 0) { require('win-com').marshalFunctions(services.Deref(), unknown).Release(services.Deref()); }
+        if (locator) { require('win-com').marshalFunctions(locator, unknown).Release(locator); }
+    }
 }
 
 module.exports = { query: query, queryAsync: queryAsync };

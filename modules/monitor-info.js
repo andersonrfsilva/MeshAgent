@@ -106,40 +106,53 @@ function monitorinfo()
             var info = this;
             return (new promise(function (resolver, rejector) {
                 this._monitorinfo = { resolver: resolver, rejector: rejector, self: info, callback: info._gm.GetGenericGlobalCallback(4) };
-                this._monitorinfo.callback.info = this._monitorinfo;
-                this._monitorinfo.dwData = info._gm.ObjectToPtr(this._monitorinfo);
+                try
+                {
+                    this._monitorinfo.callback.info = this._monitorinfo;
+                    this._monitorinfo.dwData = info._gm.ObjectToPtr(this._monitorinfo);
 
-                this._monitorinfo.callback.results = [];
-                this._monitorinfo.callback.on('GlobalCallback', function OnMonitorInfo(hmon, hdc, r, user) {
-                    if (this.ObjectToPtr_Verify(this.info, user))
-                    {
-                        var dpi = 96;
-                        var sh = require('monitor-info')._shcore;
-                        if (sh != null)
+                    this._monitorinfo.callback.results = [];
+                    this._monitorinfo.callback.on('GlobalCallback', function OnMonitorInfo(hmon, hdc, r, user) {
+                        if (this.ObjectToPtr_Verify(this.info, user))
                         {
-                            var xdpi = require('_GenericMarshal').CreateVariable(4);
-                            var ydpi = require('_GenericMarshal').CreateVariable(4);
+                            var dpi = 96;
+                            var sh = require('monitor-info')._shcore;
+                            if (sh != null)
+                            {
+                                var xdpi = require('_GenericMarshal').CreateVariable(4);
+                                var ydpi = require('_GenericMarshal').CreateVariable(4);
 
-                            sh.GetDpiForMonitor(hmon, 0, xdpi, ydpi);
-                            dpi = xdpi.toBuffer().readUInt32LE();
+                                sh.GetDpiForMonitor(hmon, 0, xdpi, ydpi);
+                                dpi = xdpi.toBuffer().readUInt32LE();
+                            }
+
+                            var rb = r.Deref(0, 16).toBuffer();
+                            this.results.push({ left: rb.readInt32LE(0), top: rb.readInt32LE(4), right: rb.readInt32LE(8), bottom: rb.readInt32LE(12), dpi: dpi });
+
+                            var r = this.info.self._gm.CreateInteger();
+                            r.Val = 1;
+                            return (r);
                         }
+                    });
 
-                        var rb = r.Deref(0, 16).toBuffer();
-                        this.results.push({ left: rb.readInt32LE(0), top: rb.readInt32LE(4), right: rb.readInt32LE(8), bottom: rb.readInt32LE(12), dpi: dpi });
-
-                        var r = this.info.self._gm.CreateInteger();
-                        r.Val = 1;
-                        return (r);
+                    if (info._user32.EnumDisplayMonitors(0, 0, this._monitorinfo.callback, this._monitorinfo.dwData).Val == 0) {
+                        rejector('LastError=' + info._kernel32.GetLastError().Val);
+                        return;
                     }
-                });
-
-                if (info._user32.EnumDisplayMonitors(0, 0, this._monitorinfo.callback, this._monitorinfo.dwData).Val == 0) {
-                    rejector('LastError=' + info._kernel32.GetLastError().Val);
-                    return;
+                    var results = this._monitorinfo.callback.results;
                 }
-                else {
-                    resolver(this._monitorinfo.callback.results);
+                finally
+                {
+                    try { this._monitorinfo.callback.close(); }
+                    finally
+                    {
+                        delete this._monitorinfo.callback.info;
+                        delete this._monitorinfo.callback.results;
+                        delete this._monitorinfo.dwData;
+                        delete this._monitorinfo;
+                    }
                 }
+                resolver(results);
 
             }));
         }
