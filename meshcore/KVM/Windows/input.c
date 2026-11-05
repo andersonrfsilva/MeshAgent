@@ -23,6 +23,8 @@ limitations under the License.
 
 #include "microstack/ILibCrypto.h"
 #include "meshcore/meshdefines.h"
+#include "microstack/ILibRemoteLogging.h"
+extern ILibRemoteLogging gKVMRemoteLogging;
 
 #if defined(WIN32) && !defined(_WIN32_WCE) && !defined(_MINCORE)
 #define _CRTDBG_MAP_ALLOC
@@ -248,23 +250,20 @@ void CALLBACK KVMWinEventProc(
 
 void KVM_StopMessagePump()
 {
-	if (CUR_HWND != NULL) 
+	if (CUR_HWND != NULL) { PostMessageA(CUR_HWND, WM_QUIT, 0, 0); }
+	if (CUR_WORKTHREAD != NULL)
 	{
-		PostMessageA(CUR_HWND, WM_QUIT, 0, 0);
-		if (WaitForSingleObjectEx(CUR_WORKTHREAD, 5000, TRUE) == 0) { CloseHandle(CUR_WORKTHREAD); CUR_WORKTHREAD = NULL; }
-		if (CUR_APCTHREAD != NULL) { CloseHandle(CUR_APCTHREAD); CUR_APCTHREAD = NULL; }
+		while (WaitForSingleObjectEx(CUR_WORKTHREAD, INFINITE, TRUE) == WAIT_IO_COMPLETION) {}
+		CloseHandle(CUR_WORKTHREAD);
+		CUR_WORKTHREAD = NULL;
 	}
+	SleepEx(0, TRUE);
+	if (CUR_APCTHREAD != NULL) { CloseHandle(CUR_APCTHREAD); CUR_APCTHREAD = NULL; }
 }
 
 void KVM_UnInitMouseCursors()
 {
-	if (CUR_HOOK != NULL)
-	{
-		UnhookWinEvent(CUR_HOOK);
-		CUR_HOOK = NULL;
-
-		KVM_StopMessagePump();
-	}
+	KVM_StopMessagePump();
 }
 
 LRESULT CALLBACK KVMWindowProc(
@@ -337,19 +336,33 @@ DWORD WINAPI KVM_InitMessagePumpEx(LPVOID parm)
 		HHOOK hhkLowLevelKybd = SetWindowsHookEx(WH_KEYBOARD_LL, KeyboardProc, 0, 0);
 
 		CUR_HWND = CreateWindowExA(0x00000088, "MainWWW2Class", "TestTitle", 0x00800000, 0, 0, 100, 100, 0, 0, 0, 0);
-		KVM_PumpMessage();
+		SetEvent((HANDLE)parm);
+		if (CUR_HWND != NULL) { KVM_PumpMessage(); }
+		if (CUR_HOOK != NULL) { UnhookWinEvent(CUR_HOOK); CUR_HOOK = NULL; }
 		DestroyWindow(CUR_HWND);
 		CUR_HWND = NULL;
 
 		UnhookWindowsHookEx(hhkLowLevelKybd);
-		UnregisterClassA((LPCSTR)a, GetModuleHandleA(NULL));
+		UnregisterClassA("MainWWW2Class", GetModuleHandleA(NULL));
+	}
+	else
+	{
+		SetEvent((HANDLE)parm);
 	}
 	return(0);
 }
 void KVM_InitMessagePump()
 {
-	CUR_APCTHREAD = OpenThread(THREAD_ALL_ACCESS, FALSE, GetCurrentThreadId());
-	CUR_WORKTHREAD = CreateThread(NULL, 0, KVM_InitMessagePumpEx, NULL, 0, 0);
+	HANDLE ready = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (ready == NULL) { return; }
+	CUR_APCTHREAD = OpenThread(THREAD_SET_CONTEXT, FALSE, GetCurrentThreadId());
+	if (CUR_APCTHREAD != NULL)
+	{
+		CUR_WORKTHREAD = CreateThread(NULL, 0, KVM_InitMessagePumpEx, ready, 0, 0);
+		if (CUR_WORKTHREAD != NULL) { WaitForSingleObject(ready, INFINITE); }
+		else { CloseHandle(CUR_APCTHREAD); CUR_APCTHREAD = NULL; }
+	}
+	CloseHandle(ready);
 }
 
 void KVM_InitMouseCursors(void *pendingPackets)
@@ -395,6 +408,8 @@ void MouseAction(double absX, double absY, int button, short wheel)
 {
 	INPUT mouse;
 	if (button == 0x88) return; // Double click indication, no nothing on windows.
+	// Protocol button bits are the six Win32 button transitions; wheel is separate.
+	if ((button & ~(MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_MIDDLEUP)) != 0) { return; }
 	mouse.type = INPUT_MOUSE;
 	mouse.mi.dx = (long)absX;
 	mouse.mi.dy = (long)absY;
@@ -586,7 +601,11 @@ int TouchAction1(unsigned char id, unsigned int flags, unsigned short x, unsigne
 
 	if (g_TouchLoadLibraryState != 1) return 0;
 	MakeTouchObject(&contact, id, (POINTER_FLAGS)flags, x, y);
-	if (!g_TouchInjectionCall(1, &contact)) { printf("TOUCH1ERROR: id=%u, flags=%u, x=%u, y=%u, err=%ld\r\n", id, flags, x, y, GetLastError()); return 1; }
+	if (!g_TouchInjectionCall(1, &contact))
+	{
+		ILibRemoteLogging_printf(gKVMRemoteLogging, ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_1, "TOUCH1ERROR: id=%u, flags=%u, x=%u, y=%u, err=%ld", id, flags, x, y, GetLastError());
+		return 1;
+	}
 
 	//printf("TOUCH: id=%d, flags=%d, x=%d, y=%d\r\n", id, flags, x, y);
 	return 0;
@@ -597,6 +616,7 @@ int TouchAction2(char* data, int datalen, int scaling)
 	int i, records = datalen / 9;
 	POINTER_TOUCH_INFO contact[16];
 
+	if (data == NULL || datalen <= 0 || datalen % 9 != 0 || scaling <= 0) { return 0; }
 	if (g_TouchLoadLibraryState != 1) return 0;
 
 	if (records > 16) records = 16;
@@ -609,7 +629,11 @@ int TouchAction2(char* data, int datalen, int scaling)
 		MakeTouchObject(&contact[i], data[i * 9], (POINTER_FLAGS)flags, x, y);
 		//printf("TOUCH2: flags=%d, x=%d, y=%d\r\n", flags, x, y);
 	}
-	if (!g_TouchInjectionCall(records, contact)) { printf("TOUCH2ERROR: records=%d, err=%ld\r\n", records, GetLastError()); return 1; }
+	if (!g_TouchInjectionCall(records, contact))
+	{
+		ILibRemoteLogging_printf(gKVMRemoteLogging, ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_1, "TOUCH2ERROR: records=%d, err=%ld", records, GetLastError());
+		return 1;
+	}
 
 	return 0;
 }

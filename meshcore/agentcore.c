@@ -1362,10 +1362,23 @@ duk_ret_t ILibDuktape_MeshAgent_getRemoteDesktop(duk_context *ctx)
 	// Setup Remote Desktop
 #ifdef WIN32
 	#ifdef _WINSERVICE
-		kvm_relay_setup(agent->exePath, agent->runningAsConsole ? NULL : agent->pipeManager, ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink, ptrs, TSID);
+		int setupResult = kvm_relay_setup(agent->exePath, agent->runningAsConsole ? NULL : agent->pipeManager, ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink, ptrs, TSID);
 	#else
-		kvm_relay_setup(agent->exePath, NULL, ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink, ptrs, TSID);
+		int setupResult = kvm_relay_setup(agent->exePath, NULL, ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink, ptrs, TSID);
 	#endif	
+	if (setupResult == 0)
+	{
+		duk_del_prop_string(ctx, -2, REMOTE_DESKTOP_STREAM);
+		// Run the stream's once-only resource finalizers without stopping another active session.
+		memset(ptrs, 0, sizeof(RemoteDesktop_Ptrs));
+		duk_get_prop_string(ctx, -1, "emit");
+		duk_dup(ctx, -2);
+		duk_push_string(ctx, "~");
+		duk_dup(ctx, -4);
+		duk_pcall_method(ctx, 2);
+		duk_pop(ctx);
+		return ILibDuktape_Error(ctx, "Unable to start KVM session");
+	}
 #else
 	int console_uid = 0;
 	if (duk_peval_string(ctx, "require('user-sessions').consoleUid();") == 0) { console_uid = duk_get_int(ctx, -1); }
