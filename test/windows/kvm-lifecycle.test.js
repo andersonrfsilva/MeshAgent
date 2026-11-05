@@ -10,7 +10,7 @@ module.exports.run = function (count)
     kernel.CreateMethod('OpenProcess');
     kernel.CreateMethod('WaitForSingleObject');
     kernel.CreateMethod('CloseHandle');
-    var child = null, cycle = -2, samples = [], pictureFrames = 0, frames = 0;
+    var child = null, cycle = -3, samples = [], pictureFrames = 0, frames = 0;
     function fail(message)
     {
         console.log('KVM FAIL: ' + message);
@@ -83,7 +83,8 @@ module.exports.run = function (count)
         // Refresh, scale to 50%, select all displays, and resume capture.
         child.stdin.write(Buffer.from([0, 6, 0, 4, 0, 5, 0, 8, 1, 50, 2, 0, 0, 12, 0, 6, 255, 255, 0, 8, 0, 5, 0]));
         // Capture may be unavailable on a disconnected desktop; this gate checks process lifetime.
-        setTimeout(stop, 500);
+        // Let host RPC/threadpool startup settle during the three warm-up cycles.
+        setTimeout(stop, cycle < 0 ? 5000 : 500);
     }
     next();
 };
