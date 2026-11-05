@@ -42,7 +42,7 @@ function filesearch()
                     c.on('end', function ()
                     {
                         var last = this.str.trim();
-                        if (last != '') { this.parent.promise.emit('result', lines.shift()); }
+                        if (last != '') { this.parent.promise.emit('result', last); }
                         console.info1('Powershell Search Client disconnected');
                         this.end(); 
                         this.parent._connection = null;
@@ -62,19 +62,38 @@ function filesearch()
                     });
                 });
 
-                ret.child = require('child_process').execFile(process.env['windir'] + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['powershell']);
-                ret.child.stdout.on('data', function (c) { /*console.log('stdout: ' + c.toString());*/ });
-                ret.child.stdin.write('[reflection.Assembly]::LoadWithPartialName("system.core")\r\n');
-                ret.child.stdin.write('$pipe = new-object System.IO.Pipes.NamedPipeClientStream(".", "' + ret._clientpath + '", 3);\r\n');
-                ret.child.stdin.write('$pipe.Connect(); \r\n');
-                ret.child.stdin.write('$sw = new-object System.IO.StreamWriter($pipe);\r\n');
-                ret.child.stdin.write('Get-ChildItem -Path ' + root.split('\\').join('\\\\') + ' -Include ' + (Array.isArray(criteria)?criteria.join(','):criteria) + ' -File -Recurse -ErrorAction SilentlyContinue |');
-                ret.child.stdin.write(' ForEach-Object -Process { $sw.WriteLine($_.FullName); $sw.Flush(); }\r\n');
-                ret.child.stdin.write('exit\r\n');
+                function literal(value) { return "'" + String(value).split("'").join("''") + "'"; }
+                var patterns = Array.isArray(criteria) ? criteria : [criteria];
+                var script = "$ErrorActionPreference='Stop'; $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', " + literal(ret._clientpath) + ", 3); " +
+                    "$pipe.Connect(10000); $sw = New-Object System.IO.StreamWriter($pipe); try { " +
+                    "Get-ChildItem -LiteralPath " + literal(root) + " -Include @(" + patterns.map(literal).join(',') + ") -File -Recurse -ErrorAction SilentlyContinue | " +
+                    "ForEach-Object { $sw.WriteLine($_.FullName); $sw.Flush(); } } finally { $sw.Dispose(); $pipe.Dispose(); }";
+                ret.fail = function (error)
+                {
+                    if (this.server._connection) { this.server._connection.destroy(); this.server._connection = null; }
+                    this.server.close();
+                    this._rej(error);
+                };
+                try
+                {
+                    ret.child = require('child_process').execFile(process.env['windir'] + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+                        ['powershell', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]);
+                    if (!ret.child) { throw new Error('SearchError: Cannot start PowerShell'); }
+                    ret.child.parent = ret;
+                    ret.child.stdout.on('data', function () { });
+                    ret.child.stderr.on('data', function () { });
+                    ret.child.on('error', function (error) { this.parent.fail(error); });
+                    ret.child.on('exit', function (code)
+                    {
+                        if (code != 0) { this.parent.fail('SearchError: PowerShell exited with ' + code); }
+                    });
+                }
+                catch (error) { ret.fail(error); }
 
                 ret.cancel = function cancel()
                 {
-                    this.child.kill();
+                    if (this.child) { this.child.kill(); }
+                    this.fail('Search cancelled');
                 }
                 return (ret);
             };

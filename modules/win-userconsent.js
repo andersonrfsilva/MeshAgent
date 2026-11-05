@@ -144,6 +144,10 @@ var MessagePump = require('win-message-pump');
 var sh = require('monitor-info')._shcore;
 var SHM = GM.CreateNativeProxy('Shlwapi.dll');
 SHM.CreateMethod('SHCreateMemStream');
+var shell32 = GM.CreateNativeProxy('shell32.dll');
+shell32.CreateMethod('ShellExecuteW');
+var ws2_32 = GM.CreateNativeProxy('ws2_32.dll');
+ws2_32.CreateMethod('InetPtonW');
 var gdip = GM.CreateNativeProxy('Gdiplus.dll');
 
 gdip.CreateMethod('GdipBitmapSetResolution');
@@ -224,6 +228,28 @@ function pump_onExit()
     console.info1('message pump exited');
     this.promise.reject('CLOSED');
 }
+function openConsentLink(url)
+{
+    if (typeof url != 'string' || /[\s\\<>"\x00-\x1F\x7F]/.test(url) || /%(?![0-9a-f]{2})/i.test(url))
+    {
+        throw new Error('Invalid consent link URL');
+    }
+    var parts = /^https?:\/\/(?:[^\/?#@]+@)?(\[[^\]]+\]|[^\/?#: @]+)(?::([0-9]+))?(?:[\/?#].*)?$/i.exec(url);
+    if (parts == null || (parts[2] != null && Number(parts[2]) > 65535))
+    {
+        throw new Error('Invalid consent link URL');
+    }
+    if (parts[1].charAt(0) == '[')
+    {
+        if (ws2_32.InetPtonW(23, GM.CreateVariable(parts[1].slice(1, -1), { wide: true }), GM.CreateVariable(16)).Val != 1) { throw new Error('Invalid consent link URL'); }
+    }
+    else if (!/^(?:[a-z0-9\u0080-\uFFFF](?:[a-z0-9\-\u0080-\uFFFF]*[a-z0-9\u0080-\uFFFF])?)(?:\.[a-z0-9\u0080-\uFFFF](?:[a-z0-9\-\u0080-\uFFFF]*[a-z0-9\u0080-\uFFFF])?)*\.?$/i.test(parts[1]))
+    {
+        throw new Error('Invalid consent link URL');
+    }
+    var result = shell32.ShellExecuteW(0, GM.CreateVariable('open', { wide: true }), GM.CreateVariable(url, { wide: true }), 0, 0, 1);
+    if (result.Val <= 32) { throw new Error('ShellExecuteW failed: ' + result.Val); }
+}
 function pump_onMessage(msg)
 {
     switch (msg.message)
@@ -243,10 +269,15 @@ function pump_onMessage(msg)
             switch(msg.wparam)
             {
                 case 0xFFD0:
-                    var ch = require('child_process').execFile(process.env['windir'] + '\\system32\\cmd.exe', ['/C START ' + this.linkText.url], { windowsRawCommandLine: true });
-                    ch.stdout.on('data', function () { });
-                    ch.waitExit();
-                    console.info1(this.linkText.url + ' [CLICKED]');
+                    try
+                    {
+                        openConsentLink(this.linkText.url);
+                        console.info1(this.linkText.url + ' [CLICKED]');
+                    }
+                    catch (e)
+                    {
+                        console.info1('Consent link failed: ' + e);
+                    }
                     break;
                 case 0xFFF0:
                     this._addAsyncMethodCall(this._user32.IsDlgButtonChecked.async, [this._HANDLE, 0xFFF0]).then(function (v)

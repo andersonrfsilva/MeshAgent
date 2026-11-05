@@ -25,6 +25,22 @@ function newHex(numBytes)
     return (b.toString('hex'));
 }
 
+function windowsArgument(value)
+{
+    return ('"' + String(value).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1') + '"');
+}
+
+function runScheduledTask(args, name)
+{
+    var child = require('child_process').execFile(process.env['windir'] + '\\system32\\schtasks.exe', ['schtasks'].concat(args));
+    child.stderr.on('data', function (c) { });
+    child.stdout.on('data', function (c) { });
+    child.stdin.end();
+    child.on('exit', function (code) { this.exitCode = code; });
+    child.waitExit();
+    if (child.exitCode !== 0) { throw ('schtasks ' + args[0] + ' failed for ' + name + ': ' + child.exitCode); }
+}
+
 //
 // Close a socket that failed authentication or framing. Only that socket is affected.
 //
@@ -161,6 +177,9 @@ function childContainer()
         // Spawn the child
         if(options.user && process.platform == 'win32')
         {
+            var taskName = 'MeshUserTask-' + ipcId;
+            var nativeCreated = false;
+            var nativeStarted = false;
             try
             {
                 // First try to use Win-Task
@@ -168,35 +187,49 @@ function childContainer()
                 if (u[0] == '"') { u = u.substring(1, u.length - 1); }
                 var tokens = u.split('\\');
                 if (tokens.length != 2) { throw ('invalid user format'); }
-                user = tokens[1];
-                domain = tokens[0];
+                var user = tokens[1];
+                var domain = tokens[0];
 
-                var task = { name: 'MeshUserTask', user: user, domain: domain, execPath: process.execPath, arguments: ['-b64exec ' + script] };
+                var task = { name: taskName, user: user, domain: domain, execPath: process.execPath, arguments: ['-b64exec ' + script] };
                 require('win-tasks').addTask(task);
-                require('win-tasks').getTask({ name: 'MeshUserTask' }).run();
-                require('win-tasks').deleteTask('MeshUserTask');
-                return (ret);
+                nativeCreated = true;
+                require('win-tasks').getTask({ name: taskName }).run();
+                nativeStarted = true;
             }
             catch(z)
             {
             }
+            if (nativeCreated)
+            {
+                try { require('win-tasks').deleteTask(taskName); }
+                catch (cleanupError) { ret._ipc.close(); throw (cleanupError); }
+            }
+            if (nativeStarted) { return (ret); }
 
             // Use Task Scheduler, as failover
-            var parms = '/C SCHTASKS /CREATE /F /TN MeshUserTask /SC ONCE /ST 00:00 ';
-            parms += ('/RU ' + options.user + ' ');
-            parms += ('/TR "\\"' + process.execPath + '\\" -b64exec ' + script + '"');
-
-            var child = require('child_process').execFile(process.env['windir'] + '\\system32\\cmd.exe', [parms], { windowsRawCommandLine: true });
-            child.stderr.on('data', function (c) { });
-            child.stdout.on('data', function (c) { });
-            child.waitExit();
-
-            child = require('child_process').execFile(process.env['windir'] + '\\system32\\cmd.exe', ['cmd']);
-            child.stderr.on('data', function (c) { });
-            child.stdout.on('data', function (c) { });
-            child.stdin.write('SCHTASKS /RUN /TN MeshUserTask\r\n');
-            child.stdin.write('SCHTASKS /DELETE /F /TN MeshUserTask\r\nexit\r\n');
-            child.waitExit();
+            var created = false;
+            var taskError = null;
+            try
+            {
+                var createArgs = ['/CREATE', '/TN', taskName, '/SC', 'ONCE', '/ST', '00:00', '/RU', options.user, '/IT', '/TR', windowsArgument(process.execPath) + ' -b64exec ' + windowsArgument(script)];
+                if (String(options.user).toUpperCase() != 'SYSTEM') { createArgs.push('/RP', ''); }
+                runScheduledTask(createArgs, taskName);
+                created = true;
+                runScheduledTask(['/RUN', '/TN', taskName], taskName);
+            }
+            catch (launchError)
+            {
+                taskError = launchError;
+            }
+            finally
+            {
+                if (created)
+                {
+                    try { runScheduledTask(['/DELETE', '/F', '/TN', taskName], taskName); }
+                    catch (cleanupError) { taskError = taskError == null ? cleanupError : String(taskError) + '; ' + String(cleanupError); }
+                }
+            }
+            if (taskError != null) { ret._ipc.close(); throw (taskError); }
         }
         else
         {
