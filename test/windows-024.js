@@ -66,7 +66,7 @@ if (process.platform != 'win32')
     child.emit('error', 'spawn failed');
     check.strictEqual(failure, 'spawn failed');
     check.strictEqual(failed.server.closed, true);
-    var launches = [], writes = [], removed = [];
+    var launches = [], writes = [], removed = [], taskExit = 0;
     var dependencies = {
         promise: fakePromise, 'service-manager': function () { },
         fs: { writeFileSync: function (path, data) { writes.push([path, data.toString('utf16le')]); }, existsSync: function () { return true; }, unlinkSync: function (path) { removed.push(path); } },
@@ -75,7 +75,7 @@ if (process.platform != 'win32')
         child_process: { execFile: function (target, args)
         {
             launches.push([target, args, writes.length]);
-            return { stdout: { on: function () { } }, stderr: { on: function () { } }, on: function (event, callback) { if (event == 'exit') { this.exit = callback; } }, waitExit: function () { if (this.exit) { this.exit(0); } } };
+            return { stdout: { on: function () { } }, stderr: { on: function () { } }, on: function (event, callback) { if (event == 'exit') { this.exit = callback; } }, waitExit: function () { if (this.exit) { this.exit(taskExit); } } };
         } }
     };
     var schedulerSandbox = { module: { exports: {} }, require: function (name) { if (!dependencies[name]) { throw new Error(name); } return dependencies[name]; }, process: { platform: 'win32', env: { windir: 'C:\\Windows' } }, Buffer: Buffer, console: { log: function () { } } };
@@ -98,6 +98,12 @@ if (process.platform != 'win32')
     scheduler.create({ name: 'task & %PATH%', service: 'svc & %PATH%', minute: 1 });
     args = launches[launches.length - 1][1];
     check.strictEqual(args[args.indexOf('/TR') + 1], '"C:\\Windows\\system32\\net.exe" start "svc & %PATH%"');
+    taskExit = 1;
+    var beforeFailure = launches.length;
+    check.throws(function () { scheduler.editActionCommand('existing task', 'new.exe', '', '<Task><Actions><Exec><Command>old.exe</Command></Exec></Actions></Task>'); });
+    check.strictEqual(launches.length, beforeFailure + 1);
+    check.strictEqual(launches[beforeFailure][1][1], '/CREATE');
+    check.strictEqual(removed.length, 2);
     console.log('PASS native boundary fixtures');
     process.exit(0);
 }
