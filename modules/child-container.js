@@ -15,14 +15,87 @@ limitations under the License.
 */
 
 
+//
+// Returns numBytes of cryptographic randomness as hex. Throws if the native RNG is unavailable; there is no weaker fallback.
+//
+function newHex(numBytes)
+{
+    var b = require('EncryptionStream').GenerateRandom(numBytes);
+    if (b == null || b.length != numBytes) { throw ('Secure random generator unavailable'); }
+    return (b.toString('hex'));
+}
+
+//
+// Close a socket that failed authentication or framing. Only that socket is affected.
+//
+function dropSocket(s)
+{
+    try { if (typeof (s.destroy) == 'function') { s.destroy(); } else { s.end(); } } catch (x) { }
+}
+
+function removeCandidate(srv, s)
+{
+    var i;
+    if (srv._candidates && (i = srv._candidates.indexOf(s)) >= 0) { srv._candidates.splice(i, 1); }
+}
+
+//
+// The first connection to the pipe is NOT trusted. Every connection is a candidate until its first frame is a
+// valid { command: 'auth', token: <token>, channel: 'child' }. Nothing is sent to a candidate before that.
+//
+function candidateConnection(s)
+{
+    var srv = this;
+    s._authed = false;
+    srv._candidates.push(s);
+    s.on('error', function () { });
+    s.on('close', function () { removeCandidate(srv, s); });
+    s._frames = require('ipc-frames').create(function (cmd)
+    {
+        if (!s._authed)
+        {
+            if (require('ipc-frames').isAuth(cmd, srv._token, 'child')) { childAuthenticated(srv, s); }
+            else { s._frames.detach(); removeCandidate(srv, s); dropSocket(s); }
+            return;
+        }
+        switch (cmd.command)
+        {
+            case 'message':
+                s._parent.parent.emit('message', cmd.value);
+                break;
+            default:
+                break;
+        }
+    }, function () { removeCandidate(srv, s); dropSocket(s); });
+    s.on('data', function (c) { this._frames.push(c); });
+}
+
+function childAuthenticated(srv, s)
+{
+    var i, data, parent = srv.parent;
+    s._authed = true;
+    for (i = 0; i < srv._candidates.length; ++i) { if (srv._candidates[i] != s) { dropSocket(srv._candidates[i]); } }
+    srv._candidates = [];
+    srv.close();
+    s.descriptorMetadata = 'child-container';
+    parent._client = s;
+    s._parent = srv;
+    for (var m in parent.options.modules)
+    {
+        data = { command: 'addModule', value: { name: parent.options.modules[m].name, js: parent.options.modules[m].script } };
+        parent.send(data);
+    }
+    data = { command: 'launch', value: { module: parent.options.launch.module, method: parent.options.launch.method, args: parent.options.launch.args } };
+    parent.send(data);
+    parent.emit('ready');
+}
+
 function childContainer()
 {
     this._ObjectID = 'child-container';
     this.create = function create(options)
     {
         if (!options || !options.launch || !options.launch.module || !options.launch.method || !options.launch.args) { throw ('Invalid Parameters'); }
-
-        var ipcInteger;
 
         var ret = { options: options };
         require('events').EventEmitter.call(ret, true)
@@ -53,12 +126,7 @@ function childContainer()
             .addMethod('send', function child_container_send2(obj)
             {
                 if (!this._client) { throw ('Not Connected'); }
-                var d, h = Buffer.alloc(4);
-
-                d = Buffer.from(JSON.stringify(obj));
-                h.writeUInt32LE(d.length + 4);
-                this._client.write(h);
-                this._client.write(d);
+                this._client.write(require('ipc-frames').encode(obj));
             });
         Object.defineProperty(ret, "descriptorMetadata", {
             set: function (v)
@@ -70,64 +138,19 @@ function childContainer()
         ret._ipc = require('net').createServer(); ret._ipc.parent = ret;       
         ret._ipc.on('close', function () { this.parent.emit('exit'); });
 
-        while (true)
-        {
-            if (options._debugIPC && options._ipcInteger != null)
-            { ipcInteger = options._ipcInteger; }
-            else
-            {
-                ipcInteger = require('tls').generateRandomInteger('1000', '9999');
-            }
-            ret._ipcPath = '\\\\.\\pipe\\taskRedirection-' + ipcInteger;
+        // Fresh per-creation secrets. There is deliberately no fallback to a weaker random source.
+        var token = newHex(16);
+        var ipcId = newHex(8);
+        ret._ipcPath = '\\\\.\\pipe\\taskRedirection-' + ipcId;
+        ret._ipc._token = token;
+        ret._ipc._candidates = [];
 
-            try
-            {
-                ret._ipc.listen({ path: ret._ipcPath, writableAll: true });
-                break;
-            }
-            catch (x)
-            {
-                if(options._ipcInteger != null)
-                {
-                    console.log('DebugError: Unable to bind to IPC channel: ' + ipcInteger);
-                    return (ret);
-                }
-            }
-        }
-        var script = Buffer.from("console.log('CHILD/START');require('child-container').connect('" + ipcInteger + "');").toString('base64');
-        ret._ipc.once('connection', function onConnect(s)
-        {
-            this.close();
-            s.descriptorMetadata = 'child-container';
-            this.parent._client = s;
-            this.parent._client._parent = this;
-            var data;
-            for (var m in this.parent.options.modules)
-            {
-                data = { command: 'addModule', value: { name: this.parent.options.modules[m].name, js: this.parent.options.modules[m].script } };
-                this.parent.send(data);
-            }
-            
-            data = { command: 'launch', value: { module: this.parent.options.launch.module, method: this.parent.options.launch.method, args: this.parent.options.launch.args } };
-            this.parent.send(data);
-            s.on('data', function (c)
-            {
-                var cLen;
-                if (c.length < 4 || (cLen = c.readUInt32LE(0)) > c.length) { this.unshift(c); return; }
-                var cmd = JSON.parse(c.slice(4, cLen).toString());
-                switch (cmd.command)
-                {
-                    case 'message':
-                        this._parent.parent.emit('message', cmd.value);
-                        break;
-                     default:
-                        break;
-                }
-
-                if (cLen < c.length) { this.unshift(c.slice(cLen)); }
-            });
-            this.parent.emit('ready');
-        });
+        // Cross-session launches (explicit user/uid) need the other user's access to the pipe, so only then is it writable by all.
+        // Same-owner launches keep the default ACL. The token only defends against accidental or hostile first connectors;
+        // it is not a boundary against administrators or anyone who can read the child's command line.
+        ret._ipc.listen({ path: ret._ipcPath, writableAll: (options.user != null || options.uid != null) });
+        var script = Buffer.from("console.log('CHILD/START');require('child-container').connect(" + JSON.stringify(ipcId) + "," + JSON.stringify(token) + ");").toString('base64');
+        ret._ipc.on('connection', candidateConnection);
 
         if (options._debugIPC)
         {
@@ -214,9 +237,10 @@ function childContainer()
         }
         return (ret);
     }
-    this.connect = function (ipcNumber)
+    this.connect = function (ipcId, token)
     {
-        var ipcPath = '\\\\.\\pipe\\taskRedirection-' + ipcNumber;
+        var frames = require('ipc-frames');
+        var ipcPath = '\\\\.\\pipe\\taskRedirection-' + ipcId;
         this._ipcClient = require('net').createConnection({ path: ipcPath });
         this._ipcClient._parent = this;
         require('events').EventEmitter.call(this, true)
@@ -229,24 +253,15 @@ function childContainer()
             .addMethod('send', function child_container_send1(data)
             {
                 if (!this._ipcClient) { throw ('Not Connected'); }
-                var d, h = Buffer.alloc(4);
-
-                d = Buffer.from(JSON.stringify(data));
-                h.writeUInt32LE(d.length + 4);
-                this._ipcClient.write(h);
-                this._ipcClient.write(d);
+                this._ipcClient.write(require('ipc-frames').encode(data));
             });
         Object.defineProperty(this, 'child', { value: true });
         this._ipcClient.on('error', function () { console.log('ERROR/EXITING'); process._exit(); }); // If the child can't connect to the parent, we must exit, because otherwise we will just hang around forever.
         this._ipcClient.on('connect', function ()
         {
-            this.on('close', function () { process._exit(0); });
-            this.on('data', function (c)
+            var sock = this;
+            this._frames = frames.create(function (cmd)
             {
-                var cLen;
-                if (c.length < 4 || (cLen = c.readUInt32LE(0)) > c.length) { this.unshift(c); return; }
-
-                var cmd = JSON.parse(c.slice(4, cLen).toString());
                 switch (cmd.command)
                 {
                     case 'addModule':
@@ -254,29 +269,32 @@ function childContainer()
                         break;
                     case 'launch':
                         var obj = require(cmd.value.module);
-                        this._result = obj[cmd.value.method].apply(obj, cmd.value.args);
-                        this.on('end', function () { process.exit(); });
+                        sock._result = obj[cmd.value.method].apply(obj, cmd.value.args);
+                        sock.on('end', function () { process.exit(); });
                         break;
                     case 'message':
-                        this._parent.emit('message', cmd.value);
+                        sock._parent.emit('message', cmd.value);
                         break;
                     case '_disconnect':
                         console.log('Disconnecting...');
-                        this.end();
+                        sock.end();
                         break;
                     case 'exit':
                         try
                         {
-                            this._parent.emit('exit');
+                            sock._parent.emit('exit');
                         }
                         catch (ee)
                         { }
                         process._exit(0);
                         break;
                 }
+            }, function () { process._exit(0); }); // Invalid frame from the parent: nothing here can be trusted, so exit
+            this.on('close', function () { process._exit(0); });
+            this.on('data', function (c) { this._frames.push(c); });
 
-                if (cLen < c.length) { this.unshift(c.slice(cLen)); }
-            });
+            // Listeners are in place, so authenticate. The parent sends nothing until this frame is accepted.
+            this.write(frames.authFrame(token, 'child'));
         });
     };
 }
