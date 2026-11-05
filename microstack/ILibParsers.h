@@ -1140,7 +1140,7 @@ int ILibIsRunningOnChainThread(void* chain);
 		HANDLE fileHandle;
 		OVERLAPPED *p;
 		void *user;
-		char *metadata;
+		ULARGE_INTEGER initialOffset;
 	}ILibChain_WriteEx_data;
 
 	void* ILibChain_WaitHandle_RemoveAndSaveState(void *chain, HANDLE h);
@@ -1151,14 +1151,17 @@ int ILibIsRunningOnChainThread(void* chain);
 
 	void ILibChain_WaitHandle_UpdateMetadata(void *chain, HANDLE h, char *metadata);
 	void ILibChain_AddWaitHandleEx(void *chain, HANDLE h, int msTIMEOUT, ILibChain_WaitHandleHandler handler, void *user, char *metadata);
-	#define ILibChain_AddWaitHandle(chain, h, msTIMEOUT, handler, user) ILibChain_AddWaitHandleEx(chain, h, msTIMEOUT, handler, user, ILibChain_MetaData(__FILE__, __LINE__))
+	#define ILibChain_StringifyLine2(value) #value
+	#define ILibChain_StringifyLine(value) ILibChain_StringifyLine2(value)
+	#define ILibChain_AddWaitHandle(chain, h, msTIMEOUT, handler, user) ILibChain_AddWaitHandleEx(chain, h, msTIMEOUT, handler, user, __FILE__ ":" ILibChain_StringifyLine(__LINE__))
 	#define ILibChain_RemoveWaitHandle(chain, h) ILibChain_RemoveWaitHandleEx(chain, h, 0)
 	void ILibChain_RemoveWaitHandleEx(void *chain, HANDLE h, int clean);
+	void ILibChain_CancelOverlapped(HANDLE h, OVERLAPPED *p);
 
 	void ILibChain_ReadEx2(void *chain, HANDLE h, OVERLAPPED *p, char *buffer, DWORD bufferLen, ILibChain_ReadEx_Handler handler, void *user, char *metadata);
-	#define ILibChain_ReadEx(chain, h, overlapped, buffer, bufferLen, handler, user) ILibChain_ReadEx2(chain, h, overlapped, buffer, bufferLen, handler, user, ILibChain_MetaData(__FILE__, __LINE__))
+	#define ILibChain_ReadEx(chain, h, overlapped, buffer, bufferLen, handler, user) ILibChain_ReadEx2(chain, h, overlapped, buffer, bufferLen, handler, user, __FILE__ ":" ILibChain_StringifyLine(__LINE__))
 	ILibTransport_DoneState ILibChain_WriteEx2(void *chain, HANDLE h, OVERLAPPED *p, char *buffer, DWORD bufferLen, ILibChain_WriteEx_Handler handler, void *user, char *metadata);
-	#define ILibChain_WriteEx(chain, h, overlapped, buffer, bufferLen, handler, user) ILibChain_WriteEx2(chain, h, overlapped, buffer, bufferLen, handler, user, ILibChain_MetaData(__FILE__, __LINE__))
+	#define ILibChain_WriteEx(chain, h, overlapped, buffer, bufferLen, handler, user) ILibChain_WriteEx2(chain, h, overlapped, buffer, bufferLen, handler, user, __FILE__ ":" ILibChain_StringifyLine(__LINE__))
 
 #endif
 	char *ILibChain_MetaData(char *file, int number);

@@ -3021,7 +3021,7 @@ function serviceManager()
                 }
                 catch (e)
                 {
-                    var child = require('child_process').execFile(process.env['windir'] + '\\system32\\cmd.exe', ['/C CHOICE /C Y /N /D Y /T 10 & del "' + servicePath + '"'], { type: 4 });
+                    var child = require('child_process').execFile(process.env['windir'] + '\\system32\\cmd.exe', ['/C CHOICE /C Y /N /D Y /T 10 & del "' + servicePath + '"'], { type: 4, windowsRawCommandLine: true });
                 }
             }
             if (this.proxy.DeleteService(service._service) == 0)
@@ -3412,7 +3412,7 @@ function serviceManager()
 
 
         console.log('\n\n');
-        console.log("child = require('child_process').execFile('" + path + "', ['" + (process.platform == 'win32' ? path.split('\\').pop() : path.split('/').pop() + "'" + (tmp != '' ? (", " + tmp) : "")) + "]);");
+        console.log("child = require('child_process').execFile(" + (process.platform == 'win32' ? JSON.stringify(path) + ", " + JSON.stringify([path.split('\\').pop()].concat(parameters)) : "'" + path + "', ['" + path.split('/').pop() + "'" + (tmp != '' ? (", " + tmp) : "") + "]") + ");");
         console.log('\n\n');
 
 
@@ -3434,7 +3434,7 @@ function serviceManager()
             }\
             function spawnChild()\
             {\
-                child = require('child_process').execFile('" + path + "', ['" + (process.platform == 'win32' ? path.split('\\').pop() : path.split('/').pop() + "'" + (tmp != '' ? (", " + tmp) : "")) + "]);\
+                child = require('child_process').execFile(" + (process.platform == 'win32' ? JSON.stringify(path) + ", " + JSON.stringify([path.split('\\').pop()].concat(parameters)) : "'" + path + "', ['" + path.split('/').pop() + "'" + (tmp != '' ? (", " + tmp) : "") + "]") + ");\
                 if(child)\
                 {\
                     child.stdout.on('data', function(c) { console.log(c.toString()); });\

@@ -4024,7 +4024,11 @@ duk_ret_t ILibDuktape_ScriptContainer_Create(duk_context *ctx)
 	char *exePath;
 	ILibProcessPipe_Manager manager;
 	ILibDuktape_ScriptContainer_Master *master;
+#ifdef WIN32
+	char *param[] = { NULL, (char*)"--slave", NULL };
+#else
 	char *param[] = { (char*)"--slave", NULL };
+#endif
 	duk_size_t bufferLen;
 	char *buffer;
 	char header[4];
@@ -4048,6 +4052,9 @@ duk_ret_t ILibDuktape_ScriptContainer_Create(duk_context *ctx)
 	duk_get_prop_string(ctx, -2, ILibDuktape_ScriptContainer_PipeManager);
 
 	exePath = (char*)duk_get_string(ctx, -2);
+#ifdef WIN32
+	param[0] = exePath;
+#endif
 	manager = (ILibProcessPipe_Manager)duk_get_pointer(ctx, -1);
 
 	duk_push_object(ctx);														// [container]

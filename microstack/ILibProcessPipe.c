@@ -30,6 +30,12 @@ limitations under the License.
 #include "ILibParsers.h"
 #include "ILibRemoteLogging.h"
 #include "ILibProcessPipe.h"
+#ifdef WIN32
+#include <bcrypt.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "bcrypt.lib")
+#endif
+#endif
 #ifndef WIN32
 #include <fcntl.h>              /* Obtain O_* constant definitions */
 #include <unistd.h>
@@ -185,6 +191,10 @@ typedef struct ILibProcessPipe_PipeObject
 	HANDLE mPipe_WriteEnd;
 	OVERLAPPED *mOverlapped,*mwOverlapped;
 	int inProgress;
+	int closing;
+	int readDispatch;
+	int freeAfterRead;
+	OVERLAPPED *queueOverlapped;
 	void *mOverlapped_opaqueData, *user3, *user4;
 #else
 	int mPipe_ReadEnd, mPipe_WriteEnd;
@@ -228,6 +238,7 @@ typedef struct ILibProcessPipe_WriteData
 {
 	char *buffer;
 	int bufferLen;
+	int offset;
 	ILibTransport_MemoryOwnership ownership;
 }ILibProcessPipe_WriteData;
 
@@ -385,12 +396,54 @@ ILibProcessPipe_Manager ILibProcessPipe_Manager_Create(void *chain)
 	return retVal;
 }
 
+#ifdef WIN32
+static void ILibProcessPipe_CancelOperation(ILibProcessPipe_PipeObject *pipe, HANDLE handle, OVERLAPPED *operation)
+{
+	DWORD transferred;
+	if (operation == NULL) { return; }
+	if (pipe->manager != NULL && operation->hEvent != NULL)
+	{
+		if (operation == pipe->mOverlapped) { ILibChain_RemoveWaitHandleEx(pipe->manager->ChainLink.ParentChain, operation->hEvent, 1); }
+		else { ILibChain_RemoveWaitHandle(pipe->manager->ChainLink.ParentChain, operation->hEvent); }
+	}
+	if (handle != NULL && handle != INVALID_HANDLE_VALUE)
+	{
+		CancelIoEx(handle, operation);
+		// Kernel completion, not chain callback dispatch, releases the I/O storage.
+		GetOverlappedResult(handle, operation, &transferred, TRUE);
+	}
+}
+#endif
 void ILibProcessPipe_FreePipe(ILibProcessPipe_Pipe pipe)
 {
 	ILibProcessPipe_PipeObject *pipeObject = (ILibProcessPipe_PipeObject*)pipe;
 	if (!ILibMemory_CanaryOK(pipeObject)) { return; }
+#ifdef WIN32
+	if (pipeObject->readDispatch)
+	{
+		pipeObject->closing = 1;
+		pipeObject->freeAfterRead = 1;
+		if (pipeObject->mProcess != NULL)
+		{
+			if (pipeObject->mProcess->stdIn == pipeObject) { pipeObject->mProcess->stdIn = NULL; }
+			if (pipeObject->mProcess->stdOut == pipeObject) { pipeObject->mProcess->stdOut = NULL; }
+			if (pipeObject->mProcess->stdErr == pipeObject) { pipeObject->mProcess->stdErr = NULL; }
+			pipeObject->mProcess = NULL;
+		}
+		return;
+	}
+#endif
 	ILibMemory_Free(pipeObject->metadata);
 #ifdef WIN32
+	pipeObject->closing = 1;
+	ILibProcessPipe_CancelOperation(pipeObject, pipeObject->mPipe_ReadEnd, pipeObject->mOverlapped);
+	ILibProcessPipe_CancelOperation(pipeObject, pipeObject->mPipe_WriteEnd, pipeObject->mwOverlapped);
+	ILibProcessPipe_CancelOperation(pipeObject, pipeObject->mPipe_WriteEnd, pipeObject->queueOverlapped);
+	if (pipeObject->queueOverlapped != NULL)
+	{
+		CloseHandle(pipeObject->queueOverlapped->hEvent);
+		free(pipeObject->queueOverlapped);
+	}
 	if (pipeObject->mPipe_ReadEnd != NULL) 
 	{
 		CloseHandle(pipeObject->mPipe_ReadEnd);
@@ -448,11 +501,13 @@ void ILibProcessPipe_FreePipe(ILibProcessPipe_Pipe pipe)
 }
 
 #ifdef WIN32
-void ILibProcessPipe_PipeObject_DisableInherit(HANDLE* h)
+int ILibProcessPipe_PipeObject_DisableInherit(HANDLE* h)
 {
-	HANDLE tmpRead = *h;
-	DuplicateHandle(GetCurrentProcess(), tmpRead, GetCurrentProcess(), h,  0, FALSE, DUPLICATE_SAME_ACCESS);
-	CloseHandle(tmpRead);
+	HANDLE replacement;
+	if (!DuplicateHandle(GetCurrentProcess(), *h, GetCurrentProcess(), &replacement, 0, FALSE, DUPLICATE_SAME_ACCESS)) { return(0); }
+	CloseHandle(*h);
+	*h = replacement;
+	return(1);
 }
 #endif
 
@@ -470,10 +525,13 @@ ILibProcessPipe_Pipe ILibProcessPipe_Pipe_CreateFromExistingWithExtraMemory(ILib
 #ifdef WIN32
 	if (handleType == ILibProcessPipe_Pipe_ReaderHandleType_Overlapped)
 	{
-		void *tmpExtra;
-		retVal->mOverlapped = (OVERLAPPED*)ILibMemory_Allocate(sizeof(OVERLAPPED), sizeof(void*), NULL, &tmpExtra);
-		if ((retVal->mOverlapped->hEvent = CreateEvent(NULL, TRUE, FALSE, NULL)) == NULL) { ILIBCRITICALEXIT(254); }
-		((void**)tmpExtra)[0] = retVal;
+		retVal->mOverlapped = (OVERLAPPED*)calloc(1, sizeof(OVERLAPPED));
+		if (retVal->mOverlapped == NULL || (retVal->mOverlapped->hEvent = CreateEvent(NULL, TRUE, FALSE, NULL)) == NULL)
+		{
+			free(retVal->mOverlapped);
+			ILibMemory_Free(retVal);
+			return(NULL);
+		}
 	}
 #else
 	fcntl(existingPipe, F_SETFL, O_NONBLOCK);
@@ -489,12 +547,15 @@ void ILibProcessPipe_Pipe_SetBrokenPipeHandler(ILibProcessPipe_Pipe targetPipe, 
 	if (ILibMemory_CanaryOK(targetPipe)) { ((ILibProcessPipe_PipeObject*)targetPipe)->brokenPipeHandler = (ILibProcessPipe_GenericBrokenPipeHandler)handler; }
 }
 
-ILibProcessPipe_PipeObject* ILibProcessPipe_CreatePipe(ILibProcessPipe_Manager manager, int pipeBufferSize, ILibProcessPipe_GenericBrokenPipeHandler brokenPipeHandler, int extraMemorySize)
+static ILibProcessPipe_PipeObject* ILibProcessPipe_CreatePipeDirectional(ILibProcessPipe_Manager manager, int pipeBufferSize, ILibProcessPipe_GenericBrokenPipeHandler brokenPipeHandler, int extraMemorySize, int parentWrites)
 {
 	ILibProcessPipe_PipeObject* retVal = NULL;
 #ifdef WIN32
-	unsigned int pipeCounter = 0;
-	char pipeName[255];
+	unsigned char random[16];
+	unsigned int attempt, i;
+	DWORD error = ERROR_SUCCESS;
+	char pipeName[64];
+	HANDLE server;
 	SECURITY_ATTRIBUTES saAttr;
 #else
 	int fd[2];
@@ -508,20 +569,44 @@ ILibProcessPipe_PipeObject* ILibProcessPipe_CreatePipe(ILibProcessPipe_Manager m
 	saAttr.nLength = sizeof(SECURITY_ATTRIBUTES);
 	saAttr.bInheritHandle = TRUE;
 	saAttr.lpSecurityDescriptor = NULL;
-
-	do
+	for (attempt = 0; attempt < 8; ++attempt)
 	{
-		sprintf_s(pipeName, sizeof(pipeName), "\\\\.\\pipe\\%p%u", (void*)retVal, pipeCounter++);
-		retVal->mPipe_ReadEnd = CreateNamedPipeA(pipeName, FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, pipeBufferSize, pipeBufferSize, 0, &saAttr);
-		if (retVal->mPipe_ReadEnd == (HANDLE)INVALID_HANDLE_VALUE) { ILIBCRITICALEXIT(254); }
-	} while (retVal->mPipe_ReadEnd == (HANDLE)ERROR_ACCESS_DENIED);
-
-	if ((retVal->mOverlapped = (struct _OVERLAPPED*)malloc(sizeof(struct _OVERLAPPED))) == NULL) { ILIBCRITICALEXIT(254); }
-	memset(retVal->mOverlapped, 0, sizeof(struct _OVERLAPPED));
-	if ((retVal->mOverlapped->hEvent = CreateEvent(NULL, TRUE, FALSE, NULL)) == NULL) { ILIBCRITICALEXIT(254); }
-
-	retVal->mPipe_WriteEnd = CreateFileA(pipeName, GENERIC_WRITE, 0, &saAttr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (retVal->mPipe_WriteEnd == INVALID_HANDLE_VALUE) { ILIBCRITICALEXIT(254); }
+#ifdef ILIB_PROCESSPIPE_TESTING
+		if (GetEnvironmentVariableA("ILIB_PROCESSPIPE_FAIL_RNG", NULL, 0) != 0) { error = ERROR_GEN_FAILURE; goto pipe_failed; }
+#endif
+		if (BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) { error = ERROR_GEN_FAILURE; goto pipe_failed; }
+		strcpy_s(pipeName, sizeof(pipeName), "\\\\.\\pipe\\meshagent-");
+		for (i = 0; i < sizeof(random); ++i) { sprintf_s(pipeName + 19 + i * 2, sizeof(pipeName) - 19 - i * 2, "%02x", random[i]); }
+		server = CreateNamedPipeA(pipeName, FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED | (parentWrites ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND), PIPE_TYPE_BYTE, 1, pipeBufferSize, pipeBufferSize, 0, &saAttr);
+		if (server != INVALID_HANDLE_VALUE) { break; }
+		error = GetLastError();
+		if (error != ERROR_ACCESS_DENIED) { goto pipe_failed; }
+	}
+	if (server == INVALID_HANDLE_VALUE) { goto pipe_failed; }
+	if (parentWrites) { retVal->mPipe_WriteEnd = server; }
+	else { retVal->mPipe_ReadEnd = server; }
+#ifdef ILIB_PROCESSPIPE_TESTING
+	if (GetEnvironmentVariableA("ILIB_PROCESSPIPE_FAIL_CREATE", NULL, 0) != 0) { error = ERROR_ACCESS_DENIED; goto pipe_failed; }
+#endif
+	server = CreateFileA(pipeName, parentWrites ? GENERIC_READ : GENERIC_WRITE, 0, &saAttr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (server == INVALID_HANDLE_VALUE) { error = GetLastError(); goto pipe_failed; }
+	if (parentWrites) { retVal->mPipe_ReadEnd = server; }
+	else { retVal->mPipe_WriteEnd = server; }
+	retVal->mOverlapped = (OVERLAPPED*)calloc(1, sizeof(OVERLAPPED));
+	if (retVal->mOverlapped == NULL) { error = ERROR_NOT_ENOUGH_MEMORY; goto pipe_failed; }
+	retVal->mOverlapped->hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (retVal->mOverlapped->hEvent == NULL) { error = GetLastError(); goto pipe_failed; }
+	if (parentWrites)
+	{
+		retVal->queueOverlapped = retVal->mOverlapped;
+		retVal->mOverlapped = NULL;
+	}
+	goto pipe_created;
+pipe_failed:
+	ILibProcessPipe_FreePipe(retVal);
+	SetLastError(error);
+	return(NULL);
+pipe_created:
 #else
 	if(pipe(fd)==0) 
 	{
@@ -533,6 +618,11 @@ ILibProcessPipe_PipeObject* ILibProcessPipe_CreatePipe(ILibProcessPipe_Manager m
 #endif
 	
 	return retVal;
+}
+
+ILibProcessPipe_PipeObject* ILibProcessPipe_CreatePipe(ILibProcessPipe_Manager manager, int pipeBufferSize, ILibProcessPipe_GenericBrokenPipeHandler brokenPipeHandler, int extraMemorySize)
+{
+	return(ILibProcessPipe_CreatePipeDirectional(manager, pipeBufferSize, brokenPipeHandler, extraMemorySize, 0));
 }
 
 void ILibProcessPipe_Process_Destroy(ILibProcessPipe_Process_Object *p)
@@ -682,6 +772,62 @@ static pid_t ILibProcessPipe_ForkPTY_BSD(int *amaster, struct termios *termp, st
 #define forkpty(amaster, name, termp, winp) ILibProcessPipe_ForkPTY_BSD(amaster, termp, winp)
 #endif
 
+#ifdef WIN32
+static WCHAR *ILibProcessPipe_ToWide(const char *text)
+{
+	int count;
+	WCHAR *wide;
+	if (text == NULL || (count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0)) <= 0 || count > 32767) { return(NULL); }
+	wide = (WCHAR*)malloc(count * sizeof(WCHAR));
+	if (wide == NULL) { return(NULL); }
+	if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide, count) != count) { free(wide); return(NULL); }
+	return(wide);
+}
+static WCHAR *ILibProcessPipe_EncodeArguments(char * const *arguments)
+{
+	size_t length = 0, position, slashes, i, repeat;
+	int pass, quote;
+	const char *cursor;
+	char *encoded = NULL;
+	WCHAR *result;
+	for (pass = 0; pass < 2; ++pass)
+	{
+		position = 0;
+#define ILIB_ARG_CHAR(c) do { if (position >= 131068) { free(encoded); return(NULL); } if (encoded != NULL) { encoded[position] = (c); } ++position; } while (0)
+		for (i = 0; arguments[i] != NULL; ++i)
+		{
+			if (i != 0) { ILIB_ARG_CHAR(' '); }
+			cursor = arguments[i];
+			quote = *cursor == 0 || strpbrk(cursor, " \t\n\v\"") != NULL;
+			if (quote) { ILIB_ARG_CHAR('"'); }
+			while (*cursor != 0)
+			{
+				slashes = 0;
+				while (*cursor == '\\') { ++slashes; ++cursor; }
+				repeat = slashes;
+				if (quote && (*cursor == '"' || *cursor == 0)) { repeat *= 2; }
+				while (repeat-- != 0) { ILIB_ARG_CHAR('\\'); }
+				if (*cursor == 0) { break; }
+				if (*cursor == '"') { ILIB_ARG_CHAR('\\'); }
+				ILIB_ARG_CHAR(*cursor++);
+			}
+			if (quote) { ILIB_ARG_CHAR('"'); }
+		}
+		if (pass == 0)
+		{
+			length = position;
+			encoded = (char*)malloc(length + 1);
+			if (encoded == NULL) { return(NULL); }
+		}
+	}
+#undef ILIB_ARG_CHAR
+	encoded[length] = 0;
+	result = ILibProcessPipe_ToWide(encoded);
+	free(encoded);
+	return(result);
+}
+#endif
+
 ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_Manager pipeManager, char* target, char* const* parameters, ILibProcessPipe_SpawnTypes spawnType, void *sid, void *envvars, int extraMemorySize)
 {
 	ILibProcessPipe_Process_Object* retVal = NULL;
@@ -689,19 +835,31 @@ ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_
 	if (needSetSid != 0) { spawnType ^= ILibProcessPipe_SpawnTypes_POSIX_DETACHED; }
 
 #ifdef WIN32
-	STARTUPINFOW info = { 0 };
+	STARTUPINFOEXW info = { 0 };
 	PROCESS_INFORMATION processInfo = { 0 };
-	SECURITY_ATTRIBUTES saAttr;
-	char* parms = NULL;
-	DWORD sessionId;
-	HANDLE token = NULL, userToken = NULL, procHandle = NULL;
-	int allocParms = 0;
-	
-	ZeroMemory(&processInfo, sizeof(PROCESS_INFORMATION));
-	ZeroMemory(&info, sizeof(STARTUPINFOW));
-
-
-	if (spawnType != ILibProcessPipe_SpawnTypes_SPECIFIED_USER && spawnType != ILibProcessPipe_SpawnTypes_DEFAULT && (sessionId = WTSGetActiveConsoleSessionId()) == 0xFFFFFFFF) { return(NULL); } // No session attached to console, but requested to execute as logged in user
+	DWORD sessionId = 0, error = ERROR_SUCCESS;
+	DWORD creationFlags = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+	HANDLE token = NULL, userToken = NULL, procHandle = NULL, inherited[3];
+	WCHAR *wideTarget = NULL, *commandLine = NULL;
+	void *ownedEnvironment = NULL;
+	SIZE_T attributeSize = 0;
+	BOOL spawned = FALSE, attributesInitialized = FALSE;
+	char *fallbackArguments[2] = { target, NULL };
+	int rawCommand = (spawnType & ILibProcessPipe_SpawnTypes_WINDOWS_RAW_COMMAND) != 0;
+	spawnType &= ~ILibProcessPipe_SpawnTypes_WINDOWS_RAW_COMMAND;
+	switch (spawnType)
+	{
+		case ILibProcessPipe_SpawnTypes_DEFAULT:
+		case ILibProcessPipe_SpawnTypes_DETACHED:
+		case ILibProcessPipe_SpawnTypes_USER:
+		case ILibProcessPipe_SpawnTypes_WINLOGON:
+		case ILibProcessPipe_SpawnTypes_SPECIFIED_USER:
+			break;
+		default:
+			SetLastError(ERROR_INVALID_PARAMETER);
+			return(NULL);
+	}
+	if (spawnType != ILibProcessPipe_SpawnTypes_SPECIFIED_USER && spawnType != ILibProcessPipe_SpawnTypes_DEFAULT && spawnType != ILibProcessPipe_SpawnTypes_DETACHED && (sessionId = WTSGetActiveConsoleSessionId()) == 0xFFFFFFFF) { return(NULL); } // No session attached to console, but requested to execute as logged in user
 	if (spawnType != ILibProcessPipe_SpawnTypes_DEFAULT && spawnType != ILibProcessPipe_SpawnTypes_DETACHED)
 	{
 		procHandle = GetCurrentProcess();
@@ -710,37 +868,19 @@ ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_
 		// The KVM alternates with WINLOGON when it restarts its child, which has to stay in the session the viewer picked. 0 and -1 still mean the console session.
 		if ((spawnType == ILibProcessPipe_SpawnTypes_SPECIFIED_USER) || ((spawnType == ILibProcessPipe_SpawnTypes_WINLOGON) && ((intptr_t)sid > 0))) { sessionId = (DWORD)(uint64_t)sid; }
 		if (SetTokenInformation(userToken, (TOKEN_INFORMATION_CLASS)TokenSessionId, &sessionId, sizeof(sessionId)) == 0) { CloseHandle(token); CloseHandle(userToken); ILIBMARKPOSITION(2); return(NULL); }
-		if (spawnType == ILibProcessPipe_SpawnTypes_WINLOGON) { info.lpDesktop = L"Winsta0\\Winlogon"; }
+		if (spawnType == ILibProcessPipe_SpawnTypes_WINLOGON) { info.StartupInfo.lpDesktop = L"Winsta0\\Winlogon"; }
 	}
-	if (parameters != NULL && parameters[0] != NULL && parameters[1] == NULL)
+	wideTarget = ILibProcessPipe_ToWide(target);
+	if (rawCommand)
 	{
-		parms = parameters[0];
+		if (parameters == NULL || parameters[0] == NULL || parameters[1] != NULL) { SetLastError(ERROR_INVALID_PARAMETER); goto spawn_failed; }
+		commandLine = ILibProcessPipe_ToWide(parameters[0]);
 	}
-	else if (parameters != NULL && parameters[0] != NULL && parameters[1] != NULL)
+	else
 	{
-		int len = 0;
-		int i = 0;
-		int sz = 0;
-
-		while (parameters[i] != NULL)
-		{
-			sz += ((int)strnlen_s(parameters[i++], sizeof(ILibScratchPad2)) + 1);
-		}
-		sz += (i - 1); // Need to make room for delimiter characters
-		parms = (char*)malloc(sz);
-		i = 0; len = 0;
-		allocParms = 1;
-
-		while (parameters[i] != NULL)
-		{
-			len += sprintf_s(parms + len, sz - len, "%s%s", (i == 0) ? "" : " ", parameters[i]);
-			++i;
-		}
+		commandLine = ILibProcessPipe_EncodeArguments(parameters != NULL && parameters[0] != NULL ? parameters : fallbackArguments);
 	}
-
-	saAttr.nLength = sizeof(SECURITY_ATTRIBUTES);
-	saAttr.bInheritHandle = TRUE;
-	saAttr.lpSecurityDescriptor = NULL;
+	if (wideTarget == NULL || commandLine == NULL) { SetLastError(ERROR_INVALID_PARAMETER); goto spawn_failed; }
 #else
 	pid_t pid;
 #endif
@@ -749,30 +889,39 @@ ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_
 	if (spawnType != ILibProcessPipe_SpawnTypes_DETACHED)
 	{
 		retVal->stdErr = ILibProcessPipe_CreatePipe(pipeManager, 4096, NULL, extraMemorySize);
+#ifdef WIN32
+		if (retVal->stdErr == NULL) { goto spawn_failed; }
+#endif
 		retVal->stdErr->mProcess = retVal;
 	}
 	retVal->parent = (ILibProcessPipe_Manager_Object*)pipeManager;
 	retVal->chain = retVal->parent->ChainLink.ParentChain;
 #ifdef WIN32
-	WCHAR tmp1[4096];
-	WCHAR tmp2[4096];
-
-	info.cb = sizeof(STARTUPINFOW);
+	info.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+	creationFlags |= EXTENDED_STARTUPINFO_PRESENT;
+	if (needSetSid != 0) { creationFlags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP; }
 	if (spawnType != ILibProcessPipe_SpawnTypes_DETACHED)
 	{
-		retVal->stdIn = ILibProcessPipe_CreatePipe(pipeManager, 4096, NULL, extraMemorySize);
+		retVal->stdIn = ILibProcessPipe_CreatePipeDirectional(pipeManager, 4096, NULL, extraMemorySize, 1);
+		if (retVal->stdIn == NULL) { goto spawn_failed; }
 		retVal->stdIn->mProcess = retVal;
 		retVal->stdOut = ILibProcessPipe_CreatePipe(pipeManager, 4096, NULL, extraMemorySize);
+		if (retVal->stdOut == NULL) { goto spawn_failed; }
 		retVal->stdOut->mProcess = retVal;
 
-		ILibProcessPipe_PipeObject_DisableInherit(&(retVal->stdIn->mPipe_WriteEnd));
-		ILibProcessPipe_PipeObject_DisableInherit(&(retVal->stdOut->mPipe_ReadEnd));
-		ILibProcessPipe_PipeObject_DisableInherit(&(retVal->stdErr->mPipe_ReadEnd));
-
-		info.hStdError = retVal->stdErr->mPipe_WriteEnd;
-		info.hStdInput = retVal->stdIn->mPipe_ReadEnd;
-		info.hStdOutput = retVal->stdOut->mPipe_WriteEnd;
-		info.dwFlags |= STARTF_USESTDHANDLES;
+		if (!ILibProcessPipe_PipeObject_DisableInherit(&(retVal->stdIn->mPipe_WriteEnd)) ||
+			!ILibProcessPipe_PipeObject_DisableInherit(&(retVal->stdOut->mPipe_ReadEnd)) ||
+			!ILibProcessPipe_PipeObject_DisableInherit(&(retVal->stdErr->mPipe_ReadEnd))) { goto spawn_failed; }
+		info.StartupInfo.hStdError = inherited[0] = retVal->stdErr->mPipe_WriteEnd;
+		info.StartupInfo.hStdInput = inherited[1] = retVal->stdIn->mPipe_ReadEnd;
+		info.StartupInfo.hStdOutput = inherited[2] = retVal->stdOut->mPipe_WriteEnd;
+		info.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+		InitializeProcThreadAttributeList(NULL, 1, 0, &attributeSize);
+		info.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attributeSize);
+		if (info.lpAttributeList == NULL) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); goto spawn_failed; }
+		if (!InitializeProcThreadAttributeList(info.lpAttributeList, 1, 0, &attributeSize)) { goto spawn_failed; }
+		attributesInitialized = TRUE;
+		if (!UpdateProcThreadAttribute(info.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof(inherited), NULL, NULL)) { goto spawn_failed; }
 	}
 
 	if (envvars != NULL)
@@ -786,7 +935,7 @@ ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_
 			envCount += (ILibUTF8ToWideCount(((char**)envCurrent)[0]) + ILibUTF8ToWideCount(((char**)envCurrent)[1]) + ILibUTF8ToWideCount("="));
 			envCurrent = (void*)((char*)envCurrent + 2 * sizeof(char*));
 		}
-		wideEnv = (WCHAR*)ILibMemory_SmartAllocate(2* envCount);
+		wideEnv = (WCHAR*)ILibMemory_SmartAllocate(2 * (envCount + 2));
 		tmpCnt = 0;
 
 		envCurrent = envvars;
@@ -797,30 +946,40 @@ ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_
 			tmpCnt += ILibUTF8ToWideCountEx(((char**)envCurrent)[1], wideEnv + tmpCnt, ((int)ILibMemory_Size(wideEnv) / 2) - tmpCnt);
 			envCurrent = (void*)((char*)envCurrent + 2 * sizeof(char*));
 		}
-		envvars = wideEnv;
+		envvars = ownedEnvironment = wideEnv;
 	}
 
 
-	if (((spawnType == ILibProcessPipe_SpawnTypes_DEFAULT || spawnType == ILibProcessPipe_SpawnTypes_DETACHED) && !CreateProcessW(ILibUTF8ToWideEx(target, -1, tmp1, (int)sizeof(tmp1)/2), ILibUTF8ToWideEx(parms, -1, tmp2, (int)sizeof(tmp2)/2), NULL, NULL, spawnType == ILibProcessPipe_SpawnTypes_DETACHED ? FALSE: TRUE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | (needSetSid !=0? (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP) : 0x00), envvars, NULL, &info, &processInfo)) ||
-		(spawnType != ILibProcessPipe_SpawnTypes_DEFAULT && !CreateProcessAsUserW(userToken, ILibUTF8ToWideEx(target, -1, tmp1, (int)sizeof(tmp1)/2), ILibUTF8ToWideEx(parms, -1, tmp2, (int)sizeof(tmp2)/2), NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | (needSetSid != 0 ? (DETACHED_PROCESS| CREATE_NEW_PROCESS_GROUP) : 0x00), envvars, NULL, &info, &processInfo)))
+	switch (spawnType)
 	{
-		int ll = GetLastError();
-		if (spawnType != ILibProcessPipe_SpawnTypes_DETACHED)
-		{
-			ILibProcessPipe_FreePipe(retVal->stdErr);
-			ILibProcessPipe_FreePipe(retVal->stdOut);
-			ILibProcessPipe_FreePipe(retVal->stdIn);
-		}
-		if (allocParms != 0) { free(parms); }
-		ILibMemory_Free(retVal);
-		if (token != NULL) { CloseHandle(token); }
-		if (userToken != NULL) { CloseHandle(userToken); }
-		if (envvars != NULL) { ILibMemory_Free(envvars); }
+		case ILibProcessPipe_SpawnTypes_DEFAULT:
+		case ILibProcessPipe_SpawnTypes_DETACHED:
+			spawned = CreateProcessW(wideTarget, commandLine, NULL, NULL, spawnType != ILibProcessPipe_SpawnTypes_DETACHED, creationFlags, envvars, NULL, &info.StartupInfo, &processInfo);
+			break;
+		case ILibProcessPipe_SpawnTypes_USER:
+		case ILibProcessPipe_SpawnTypes_WINLOGON:
+		case ILibProcessPipe_SpawnTypes_SPECIFIED_USER:
+			spawned = CreateProcessAsUserW(userToken, wideTarget, commandLine, NULL, NULL, TRUE, creationFlags, envvars, NULL, &info.StartupInfo, &processInfo);
+			break;
+		default:
+			SetLastError(ERROR_INVALID_PARAMETER);
+			break;
+	}
+spawn_failed:
+	error = GetLastError();
+	if (attributesInitialized) { DeleteProcThreadAttributeList(info.lpAttributeList); }
+	free(info.lpAttributeList);
+	free(wideTarget);
+	free(commandLine);
+	if (ownedEnvironment != NULL) { ILibMemory_Free(ownedEnvironment); }
+	if (token != NULL) { CloseHandle(token); token = NULL; }
+	if (userToken != NULL) { CloseHandle(userToken); userToken = NULL; }
+	if (!spawned)
+	{
+		if (retVal != NULL) { ILibProcessPipe_Process_Destroy(retVal); }
+		SetLastError(error);
 		return(NULL);
 	}
-
-	if (envvars != NULL) { ILibMemory_Free(envvars); }
-	if (allocParms != 0) { free(parms); }
 	if (spawnType != ILibProcessPipe_SpawnTypes_DETACHED)
 	{
 		CloseHandle(retVal->stdOut->mPipe_WriteEnd);	retVal->stdOut->mPipe_WriteEnd = NULL;
@@ -1212,59 +1371,68 @@ void ILibProcessPipe_Process_ReadHandler(void* user)
 #endif
 }
 #ifdef WIN32
+static ILibTransport_DoneState ILibProcessPipe_DrainWrites(ILibProcessPipe_PipeObject *pipeObject)
+{
+	ILibProcessPipe_WriteData *data;
+	DWORD written, length;
+	while ((data = (ILibProcessPipe_WriteData*)ILibQueue_PeekQueue(pipeObject->WriteBuffer)) != NULL)
+	{
+		if (data->offset == data->bufferLen)
+		{
+			ILibQueue_DeQueue(pipeObject->WriteBuffer);
+			ILibProcessPipe_WriteData_Destroy(data);
+			continue;
+		}
+		length = (DWORD)(data->bufferLen - data->offset);
+#ifdef ILIB_PROCESSPIPE_TESTING
+		{
+			char chunk[16];
+			if (GetEnvironmentVariableA("ILIB_PROCESSPIPE_WRITE_CHUNK", chunk, sizeof(chunk)) != 0)
+			{
+				DWORD limit = (DWORD)strtoul(chunk, NULL, 10);
+				if (limit > 0 && limit < length) { length = limit; }
+			}
+		}
+#endif
+		ResetEvent(pipeObject->queueOverlapped->hEvent);
+		if (!WriteFile(pipeObject->mPipe_WriteEnd, data->buffer + data->offset, length, &written, pipeObject->queueOverlapped))
+		{
+			return(GetLastError() == ERROR_IO_PENDING ? ILibTransport_DoneState_INCOMPLETE : ILibTransport_DoneState_ERROR);
+		}
+		if (written == 0 || written > length) { return(ILibTransport_DoneState_ERROR); }
+		data->offset += (int)written;
+	}
+	return(ILibTransport_DoneState_COMPLETE);
+}
 BOOL ILibProcessPipe_Process_WindowsWriteHandler(void *chain, HANDLE event, ILibWaitHandle_ErrorStatus errors, void* user)
 {
-	if (errors != ILibWaitHandle_ErrorStatus_NONE) { return(FALSE); }
 	ILibProcessPipe_PipeObject *pipeObject = (ILibProcessPipe_PipeObject*)user;
-	BOOL result;
-	DWORD bytesWritten;
-	ILibProcessPipe_WriteData* data;
-	
-	UNREFERENCED_PARAMETER(event);
-	result = GetOverlappedResult(pipeObject->mPipe_WriteEnd, pipeObject->mOverlapped, &bytesWritten, FALSE);
-	if (result == FALSE)
-	{ 
-		// Broken Pipe
-		ILibChain_RemoveWaitHandle(pipeObject->manager->ChainLink.ParentChain, pipeObject->mOverlapped->hEvent);
-		ILibRemoteLogging_printf(ILibChainGetLogger(pipeObject->manager->ChainLink.ParentChain), ILibRemoteLogging_Modules_Microstack_Pipe, ILibRemoteLogging_Flags_VerbosityLevel_1, "ILibProcessPipe[WriteHandler]: BrokenPipe(%d) on Pipe: %p", GetLastError(), (void*)pipeObject);
-		if (pipeObject->brokenPipeHandler != NULL) { ((ILibProcessPipe_GenericBrokenPipeHandler)pipeObject->brokenPipeHandler)(pipeObject); }
-		ILibProcessPipe_FreePipe(pipeObject);
-		return(TRUE);
-	}
-
+	ILibProcessPipe_WriteData *data;
+	ILibTransport_DoneState result = ILibTransport_DoneState_ERROR;
+	DWORD written;
 	ILibQueue_Lock(pipeObject->WriteBuffer);
-	while ((data = (ILibProcessPipe_WriteData*)ILibQueue_DeQueue(pipeObject->WriteBuffer)) != NULL)
+	data = (ILibProcessPipe_WriteData*)ILibQueue_PeekQueue(pipeObject->WriteBuffer);
+	if (errors == ILibWaitHandle_ErrorStatus_NONE && data != NULL &&
+		GetOverlappedResult(pipeObject->mPipe_WriteEnd, pipeObject->queueOverlapped, &written, FALSE) &&
+		written > 0 && written <= (DWORD)(data->bufferLen - data->offset))
 	{
-		ILibProcessPipe_WriteData_Destroy(data);
-		data = (ILibProcessPipe_WriteData*)ILibQueue_PeekQueue(pipeObject->WriteBuffer);
-		if (data != NULL)
-		{
-			result = WriteFile(pipeObject->mPipe_WriteEnd, data->buffer, data->bufferLen, NULL, pipeObject->mOverlapped);
-			if (result == TRUE) { continue; }
-			if (GetLastError() != ERROR_IO_PENDING)
-			{
-				// Broken Pipe
-				ILibQueue_UnLock(pipeObject->WriteBuffer);
-				ILibRemoteLogging_printf(ILibChainGetLogger(pipeObject->manager->ChainLink.ParentChain), ILibRemoteLogging_Modules_Microstack_Pipe, ILibRemoteLogging_Flags_VerbosityLevel_1, "ILibProcessPipe[WriteHandler]: BrokenPipe(%d) on Pipe: %p", GetLastError(), (void*)pipeObject);
-				ILibChain_RemoveWaitHandle(pipeObject->manager->ChainLink.ParentChain, pipeObject->mOverlapped->hEvent);
-				if (pipeObject->brokenPipeHandler != NULL) { ((ILibProcessPipe_GenericBrokenPipeHandler)pipeObject->brokenPipeHandler)(pipeObject); }
-				ILibProcessPipe_FreePipe(pipeObject);
-				return(TRUE);
-			}
-			break;
-		}
+		data->offset += (int)written;
+		result = ILibProcessPipe_DrainWrites(pipeObject);
 	}
-	if (ILibQueue_IsEmpty(pipeObject->WriteBuffer) != 0)
+	ILibQueue_UnLock(pipeObject->WriteBuffer);
+	if (result == ILibTransport_DoneState_INCOMPLETE) { return(TRUE); }
+	ILibChain_RemoveWaitHandle(chain, event);
+	if (result == ILibTransport_DoneState_ERROR)
 	{
-		ILibChain_RemoveWaitHandle(pipeObject->manager->ChainLink.ParentChain, pipeObject->mOverlapped->hEvent);
-		ILibQueue_UnLock(pipeObject->WriteBuffer);
-		if (pipeObject->handler != NULL) ((ILibProcessPipe_GenericSendOKHandler)pipeObject->handler)(pipeObject->user1, pipeObject->user2);
+		// Broken Pipe
+		if (pipeObject->brokenPipeHandler != NULL) { pipeObject->brokenPipeHandler(pipeObject); }
+		ILibProcessPipe_FreePipe(pipeObject);
 	}
-	else
+	else if (pipeObject->handler != NULL)
 	{
-		ILibQueue_UnLock(pipeObject->WriteBuffer);
+		((ILibProcessPipe_GenericSendOKHandler)pipeObject->handler)(pipeObject->user1, pipeObject->user2);
 	}
-	return(TRUE);
+	return(FALSE);
 }
 #endif
 void ILibProcessPipe_Process_SetWriteHandler(ILibProcessPipe_PipeObject *pipeObject, ILibProcessPipe_GenericSendOKHandler handler, void* user1, void* user2)
@@ -1455,6 +1623,7 @@ BOOL ILibProcessPipe_Process_Pipe_ReadExHandler(void *chain, HANDLE h, ILibWaitH
 	ILibProcessPipe_PipeObject *pipeObject = (ILibProcessPipe_PipeObject*)user;
 	ILibProcessPipe_GenericReadHandler handler = (ILibProcessPipe_GenericReadHandler)pipeObject->handler;
 	size_t consumed = 0;
+	if (pipeObject->closing) { return(FALSE); }
 	if (status == ILibWaitHandle_ErrorStatus_NONE)
 	{
 		ILIBLOGMESSAGEX2(LOGEX_PROCESSPIPE, "ReadExHandler[%p](%p) -> TotalRead: %llu, bytesRead: %llu", h, buffer, pipeObject->totalRead, bytesRead);
@@ -1464,7 +1633,11 @@ BOOL ILibProcessPipe_Process_Pipe_ReadExHandler(void *chain, HANDLE h, ILibWaitH
 			if (pipeObject->PAUSED == 0)
 			{
 				ILIBLOGMESSAGEX2(LOGEX_PROCESSPIPE, " ReadExHandler(%p, %llu, %llu); [%llu]", pipeObject->buffer + pipeObject->readOffset, pipeObject->totalRead, consumed, pipeObject->readOffset);
+				pipeObject->readDispatch = 1;
 				handler(pipeObject->buffer + pipeObject->readOffset, pipeObject->totalRead, &consumed, pipeObject->user1, pipeObject->user2);
+				pipeObject->readDispatch = 0;
+				if (pipeObject->freeAfterRead) { ILibProcessPipe_FreePipe(pipeObject); return(FALSE); }
+				if (pipeObject->closing) { return(FALSE); }
 				pipeObject->readOffset += consumed;
 				pipeObject->totalRead -= consumed;
 				ILIBLOGMESSAGEX2(LOGEX_PROCESSPIPE, "  -> readOffset: %llu, totalRead: %llu, consumed: %llu, PAUSE: %d", pipeObject->readOffset, pipeObject->totalRead, consumed, pipeObject->PAUSED);
@@ -1606,7 +1779,7 @@ BOOL ILibProcessPipe_Process_OnExit(void *chain, HANDLE event, ILibWaitHandle_Er
 	UNREFERENCED_PARAMETER(event);
 	ILibChain_RemoveWaitHandle(j->chain, j->hProcess);
 
-	if ((j->stdOut->PAUSED != 0 && j->stdOut->totalRead > 0) || (j->stdErr->PAUSED != 0 && j->stdErr->totalRead > 0))
+	if ((j->stdOut != NULL && j->stdOut->PAUSED != 0 && j->stdOut->totalRead > 0) || (j->stdErr != NULL && j->stdErr->PAUSED != 0 && j->stdErr->totalRead > 0))
 	{
 		j->hProcess_needAdd = 1;
 		return(TRUE);
@@ -1648,6 +1821,13 @@ void ILibProcessPipe_Process_AddHandlers(ILibProcessPipe_Process module, int buf
 		j->userObject = user;
 		j->exitHandler = exitHandler;
 
+		if (j->stdOut == NULL || j->stdErr == NULL || j->stdIn == NULL)
+		{
+#ifdef WIN32
+			ILibChain_AddWaitHandleEx(j->parent->ChainLink.ParentChain, j->hProcess, -1, ILibProcessPipe_Process_OnExit, j, j->metadata);
+#endif
+			return;
+		}
 		if (j->stdOut->metadata == NULL) { j->stdOut->metadata = ILibMemory_SmartAllocate_FromString("process_handle_stdout"); }
 		if (j->stdErr->metadata == NULL) { j->stdErr->metadata = ILibMemory_SmartAllocate_FromString("process_handle_stderr"); }
 		if (j->metadata == NULL) { j->metadata = ILibMemory_SmartAllocate_FromString("process_handle_exit"); }
@@ -1667,7 +1847,7 @@ void ILibProcessPipe_Process_GetWaitHandles(ILibProcessPipe_Process p, HANDLE *h
 	*hProcess = j->hProcess;
 	*read = j->stdOut->mOverlapped->hEvent;
 	*error = j->stdErr->mOverlapped->hEvent;
-	*write = j->stdIn->mOverlapped->hEvent;
+	*write = j->stdIn->queueOverlapped->hEvent;
 }
 #endif
 void ILibProcessPipe_Pipe_Close(ILibProcessPipe_Pipe po)
@@ -1676,6 +1856,14 @@ void ILibProcessPipe_Pipe_Close(ILibProcessPipe_Pipe po)
 	if (pipeObject != NULL)
 	{
 #ifdef WIN32
+		pipeObject->closing = 1;
+		ILibProcessPipe_CancelOperation(pipeObject, pipeObject->mPipe_WriteEnd, pipeObject->queueOverlapped);
+		ILibProcessPipe_CancelOperation(pipeObject, pipeObject->mPipe_WriteEnd, pipeObject->mwOverlapped);
+		if (pipeObject->mPipe_WriteEnd == pipeObject->mPipe_ReadEnd)
+		{
+			ILibProcessPipe_CancelOperation(pipeObject, pipeObject->mPipe_ReadEnd, pipeObject->mOverlapped);
+			pipeObject->mPipe_ReadEnd = NULL;
+		}
 		CloseHandle(pipeObject->mPipe_WriteEnd);
 		pipeObject->mPipe_WriteEnd = NULL;
 #else
@@ -1700,6 +1888,42 @@ ILibTransport_DoneState ILibProcessPipe_Pipe_Write(ILibProcessPipe_Pipe po, char
 		pipeObject->WriteBuffer = ILibQueue_Create();
 	}
 
+#ifdef WIN32
+	int startWrite;
+	if (pipeObject->closing || pipeObject->mPipe_WriteEnd == NULL || bufferLen < 0)
+	{
+		if (ownership == ILibTransport_MemoryOwnership_CHAIN) { free(buffer); }
+		return(ILibTransport_DoneState_ERROR);
+	}
+	if (pipeObject->queueOverlapped == NULL)
+	{
+		pipeObject->queueOverlapped = (OVERLAPPED*)calloc(1, sizeof(OVERLAPPED));
+		if (pipeObject->queueOverlapped != NULL) { pipeObject->queueOverlapped->hEvent = CreateEvent(NULL, TRUE, FALSE, NULL); }
+		if (pipeObject->queueOverlapped == NULL || pipeObject->queueOverlapped->hEvent == NULL)
+		{
+			if (ownership == ILibTransport_MemoryOwnership_CHAIN) { free(buffer); }
+			free(pipeObject->queueOverlapped);
+			pipeObject->queueOverlapped = NULL;
+			return(ILibTransport_DoneState_ERROR);
+		}
+	}
+	ILibQueue_Lock(pipeObject->WriteBuffer);
+	startWrite = ILibQueue_IsEmpty(pipeObject->WriteBuffer);
+	retVal = startWrite ? ILibTransport_DoneState_COMPLETE : ILibTransport_DoneState_INCOMPLETE;
+	ILibQueue_EnQueue(pipeObject->WriteBuffer, ILibProcessPipe_WriteData_Create(buffer, bufferLen, ownership));
+	if (retVal == ILibTransport_DoneState_COMPLETE) { retVal = ILibProcessPipe_DrainWrites(pipeObject); }
+	ILibQueue_UnLock(pipeObject->WriteBuffer);
+	if (startWrite && retVal == ILibTransport_DoneState_INCOMPLETE)
+	{
+		ILibChain_AddWaitHandle(pipeObject->manager->ChainLink.ParentChain, pipeObject->queueOverlapped->hEvent, -1, ILibProcessPipe_Process_WindowsWriteHandler, pipeObject);
+	}
+	else if (retVal == ILibTransport_DoneState_ERROR)
+	{
+		if (pipeObject->brokenPipeHandler != NULL) { pipeObject->brokenPipeHandler(pipeObject); }
+		ILibProcessPipe_FreePipe(pipeObject);
+	}
+	return(retVal);
+#else
 	ILibQueue_Lock(pipeObject->WriteBuffer);
 	if (ILibQueue_IsEmpty(pipeObject->WriteBuffer) == 0)
 	{
@@ -1707,10 +1931,6 @@ ILibTransport_DoneState ILibProcessPipe_Pipe_Write(ILibProcessPipe_Pipe po, char
 	}
 	else
 	{
-#ifdef WIN32
-		BOOL result = WriteFile(pipeObject->mPipe_WriteEnd, buffer, bufferLen, NULL, pipeObject->mOverlapped);
-		if (result == TRUE) { retVal = ILibTransport_DoneState_COMPLETE; }
-#else
 		int result = (int)write(pipeObject->mPipe_WriteEnd, buffer, bufferLen);
 		while (result >= 0 && result < bufferLen)
 		{
@@ -1719,42 +1939,23 @@ ILibTransport_DoneState ILibProcessPipe_Pipe_Write(ILibProcessPipe_Pipe po, char
 			result = (int)write(pipeObject->mPipe_WriteEnd, buffer, bufferLen);
 		}
 		if (result == bufferLen) { retVal = ILibTransport_DoneState_COMPLETE; }
-#endif
 		else
 		{
-#ifdef WIN32
-			if (GetLastError() == ERROR_IO_PENDING)
-#else
 			if (result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-#endif
 			{
 				retVal = ILibTransport_DoneState_INCOMPLETE;
 				ILibQueue_EnQueue(pipeObject->WriteBuffer, ILibProcessPipe_WriteData_Create(buffer, bufferLen, ownership));
-#ifdef WIN32
-				ILibChain_AddWaitHandle(pipeObject->manager->ChainLink.ParentChain, pipeObject->mOverlapped->hEvent, -1, ILibProcessPipe_Process_WindowsWriteHandler, pipeObject);
-#else
 				ILibLifeTime_Add(ILibGetBaseTimer(pipeObject->manager->ChainLink.ParentChain), pipeObject, 0, &ILibProcessPipe_Process_StartPipeReaderWriterEx, NULL); // Need to context switch to Chain Thread
-#endif
 			}
 			else
 			{
 				if (pipeObject->manager != NULL)
 				{
-#ifdef WIN32
-					ILibRemoteLogging_printf(ILibChainGetLogger(pipeObject->manager->ChainLink.ParentChain), ILibRemoteLogging_Modules_Microstack_Pipe, ILibRemoteLogging_Flags_VerbosityLevel_1, "ILibProcessPipe[Write]: BrokenPipe(%d) on Pipe: %p", GetLastError(), (void*)pipeObject);
-#else
 					ILibRemoteLogging_printf(ILibChainGetLogger(pipeObject->manager->ChainLink.ParentChain), ILibRemoteLogging_Modules_Microstack_Pipe, ILibRemoteLogging_Flags_VerbosityLevel_1, "ILibProcessPipe[Write]: BrokenPipe(%d) on Pipe: %p", result < 0 ? errno : 0, (void*)pipeObject);
-#endif
 				}
 				ILibQueue_UnLock(pipeObject->WriteBuffer);
 				if (pipeObject->brokenPipeHandler != NULL)
 				{
-#ifdef WIN32
-					if (pipeObject->manager != NULL)
-					{
-						ILibChain_RemoveWaitHandle(pipeObject->manager->ChainLink.ParentChain, pipeObject->mOverlapped->hEvent);
-					}
-#endif
 					((ILibProcessPipe_GenericBrokenPipeHandler)pipeObject->brokenPipeHandler)(pipeObject);
 				}
 				ILibProcessPipe_FreePipe(pipeObject);
@@ -1765,6 +1966,7 @@ ILibTransport_DoneState ILibProcessPipe_Pipe_Write(ILibProcessPipe_Pipe po, char
 	ILibQueue_UnLock(pipeObject->WriteBuffer);
 	
 	return retVal;
+#endif
 }
 void ILibProcessPipe_Process_CloseStdIn(ILibProcessPipe_Process p)
 {
@@ -1803,7 +2005,7 @@ BOOL ILibProcessPipe_Pipe_ReadEx_sink(void *chain, HANDLE h, ILibWaitHandle_Erro
 	ILibProcessPipe_PipeObject *j = (ILibProcessPipe_PipeObject*)user;
 	DWORD bytesRead = 0;
 
-	if (status == ILibWaitHandle_ErrorStatus_INVALID_HANDLE) { return(FALSE); }
+	if (j->closing || status == ILibWaitHandle_ErrorStatus_REMOVED || status == ILibWaitHandle_ErrorStatus_INVALID_HANDLE) { return(FALSE); }
 
 	if (GetOverlappedResult(j->mPipe_ReadEnd, j->mOverlapped, &bytesRead, FALSE))
 	{
@@ -1883,12 +2085,17 @@ BOOL ILibProcessPipe_Pipe_WriteEx_sink(void *chain, HANDLE h, ILibWaitHandle_Err
 ILibTransport_DoneState ILibProcessPipe_Pipe_WriteEx(ILibProcessPipe_Pipe targetPipe, char *buffer, int bufferLength, void *user, ILibProcessPipe_Pipe_WriteExHandler OnWriteHandler)
 {
 	ILibProcessPipe_PipeObject *j = (ILibProcessPipe_PipeObject*)targetPipe;
+	if (j == NULL || j->closing || bufferLength < 0) { return(ILibTransport_DoneState_ERROR); }
 	if (j->mwOverlapped == NULL)
 	{
-		void **extra;
-		j->mwOverlapped = (OVERLAPPED*)ILibMemory_Allocate(sizeof(OVERLAPPED), sizeof(void*), NULL, (void**)&extra);
-		if ((j->mwOverlapped->hEvent = CreateEvent(NULL, TRUE, FALSE, NULL)) == NULL) { ILIBCRITICALEXIT(254); }
-		extra[0] = j;
+		j->mwOverlapped = (OVERLAPPED*)calloc(1, sizeof(OVERLAPPED));
+		if (j->mwOverlapped == NULL) { return(ILibTransport_DoneState_ERROR); }
+		if ((j->mwOverlapped->hEvent = CreateEvent(NULL, TRUE, FALSE, NULL)) == NULL)
+		{
+			free(j->mwOverlapped);
+			j->mwOverlapped = NULL;
+			return(ILibTransport_DoneState_ERROR);
+		}
 	}
 	j->user3 = user;
 	j->user4 = OnWriteHandler;

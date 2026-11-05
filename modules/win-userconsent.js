@@ -243,7 +243,7 @@ function pump_onMessage(msg)
             switch(msg.wparam)
             {
                 case 0xFFD0:
-                    var ch = require('child_process').execFile(process.env['windir'] + '\\system32\\cmd.exe', ['/C START ' + this.linkText.url]);
+                    var ch = require('child_process').execFile(process.env['windir'] + '\\system32\\cmd.exe', ['/C START ' + this.linkText.url], { windowsRawCommandLine: true });
                     ch.stdout.on('data', function () { });
                     ch.waitExit();
                     console.info1(this.linkText.url + ' [CLICKED]');

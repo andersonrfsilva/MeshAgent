@@ -227,6 +227,26 @@ FILE* ILibDuktape_fs_getFilePtr(duk_context *ctx, int fd)
 	return retVal;
 }
 
+#ifdef WIN32
+static void ILibDuktape_fs_CloseWindowsHandle(duk_context *ctx, ILibDuktape_WindowsHandle_Data *data)
+{
+	if (data == NULL || data->H == NULL) { return; }
+	HANDLE handle = data->H;
+	data->H = NULL;
+	ILibChain_RemoveWaitHandleEx(duk_ctx_chain(ctx), data->p.hEvent, 1);
+	ILibChain_RemoveWaitHandleEx(duk_ctx_chain(ctx), data->write_p.hEvent, 1);
+	ILibChain_CancelOverlapped(handle, &data->p);
+	ILibChain_CancelOverlapped(handle, &data->write_p);
+	CloseHandle(handle);
+	if (data->p.hEvent != NULL) { CloseHandle(data->p.hEvent); data->p.hEvent = NULL; }
+	if (data->write_p.hEvent != NULL) { CloseHandle(data->write_p.hEvent); data->write_p.hEvent = NULL; }
+}
+static duk_ret_t ILibDuktape_fs_WindowsHandle_Finalizer(duk_context *ctx)
+{
+	ILibDuktape_fs_CloseWindowsHandle(ctx, (ILibDuktape_WindowsHandle_Data*)Duktape_GetBufferProperty(ctx, 0, FS_WINDOWS_DataPTR));
+	return(0);
+}
+#endif
 // Closes file descriptor
 duk_ret_t ILibDuktape_fs_closeSync(duk_context *ctx)
 {
@@ -242,19 +262,20 @@ duk_ret_t ILibDuktape_fs_closeSync(duk_context *ctx)
 		duk_get_prop_string(ctx, -1, FS_WINDOWS_HANDLES);	// [fs][table]
 		duk_push_pointer(ctx, tmp);							// [fs][table][H]
 		duk_get_prop(ctx, -2);								// [fs][table][container]
+		if (duk_is_null(ctx, -1)) { return(0); }
 		if (!duk_is_null_or_undefined(ctx, -1))
 		{
 			ILibDuktape_WindowsHandle_Data *data = (ILibDuktape_WindowsHandle_Data*)Duktape_GetBufferProperty(ctx, -1, FS_WINDOWS_DataPTR);
 			if (data != NULL)
 			{
 				// Free all the resources associated with this
-				CloseHandle(data->H);
-				CloseHandle(data->p.hEvent);
-				CloseHandle(data->write_p.hEvent);
+				ILibDuktape_fs_CloseWindowsHandle(ctx, data);
 			}
 			duk_pop(ctx);									// [fs][table]
 			duk_push_pointer(ctx, tmp);						// [ts][table][H]
-			duk_del_prop(ctx, -2);
+			// Keep a tombstone so repeated close cannot treat a Windows handle as a CRT descriptor.
+			duk_push_null(ctx);
+			duk_put_prop(ctx, -3);
 			return(0);
 		}
 	}
@@ -398,6 +419,7 @@ duk_ret_t ILibDuktape_fs_openSync(duk_context *ctx)
 	duk_push_object(ctx);														// [fs][table][HANDLE][container]
 	data = (ILibDuktape_WindowsHandle_Data*)Duktape_PushBuffer(ctx, sizeof(ILibDuktape_WindowsHandle_Data));//..][data]
 	duk_put_prop_string(ctx, -2, FS_WINDOWS_DataPTR);							// [fs][table][HANDLE][container]
+	ILibDuktape_CreateFinalizer(ctx, ILibDuktape_fs_WindowsHandle_Finalizer);
 	duk_put_prop(ctx, -3);														// [fs][table]
 	duk_pop_2(ctx);																// ...
 
@@ -405,6 +427,11 @@ duk_ret_t ILibDuktape_fs_openSync(duk_context *ctx)
 	data->H = fd;
 	data->p.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
 	data->write_p.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (data->p.hEvent == NULL || data->write_p.hEvent == NULL)
+	{
+		ILibDuktape_fs_CloseWindowsHandle(ctx, data);
+		return(ILibDuktape_Error(ctx, "fs.openSync(): Could not create I/O events"));
+	}
 	duk_push_uint(ctx, (duk_uint_t)(uintptr_t)fd);
 #else
 	int fd = open(path, flags);
@@ -668,7 +695,7 @@ duk_ret_t ILibDuktape_fs_write(duk_context *ctx)
 	if (data->write_callback != NULL) { return(ILibDuktape_Error(ctx, "Operation Already in progress")); }
 	duk_dup(ctx, cbx);											// [fs][table][value][callback]
 	duk_put_prop_string(ctx, -2, FS_WINDOWS_WriteCallback);		// [fs][table][value]
-	duk_get_prop_string(ctx, 1, "buffer");						// [fs][table][value][userbuffer]
+	duk_dup(ctx, 1);											// [fs][table][value][userbuffer]
 	data->write_userBuffer = duk_get_heapptr(ctx, -1);
 	duk_put_prop_string(ctx, -2, FS_WINDOWS_WriteUserBuffer);	// [fs][table][value]
 	data->write_callback = duk_require_heapptr(ctx, cbx);
@@ -685,7 +712,11 @@ duk_ret_t ILibDuktape_fs_write(duk_context *ctx)
 
 	data->write_buffer = buffer + offset;
 	data->write_bufferSize = length;
-	ILibChain_WriteEx2(duk_ctx_chain(ctx), data->H, &(data->write_p), data->write_buffer, (DWORD)data->write_bufferSize, ILibDuktape_fs_write_WindowsSink, data, "fs.write()");
+	ILibTransport_DoneState result = ILibChain_WriteEx2(duk_ctx_chain(ctx), data->H, &(data->write_p), data->write_buffer, (DWORD)data->write_bufferSize, ILibDuktape_fs_write_WindowsSink, data, "fs.write()");
+	if (result != ILibTransport_DoneState_INCOMPLETE)
+	{
+		ILibDuktape_fs_write_WindowsSink(duk_ctx_chain(ctx), data->H, result == ILibTransport_DoneState_COMPLETE ? ILibWaitHandle_ErrorStatus_NONE : ILibWaitHandle_ErrorStatus_IO_ERROR, result == ILibTransport_DoneState_COMPLETE ? (DWORD)length : 0, data);
+	}
 	return(0);
 
 #else
@@ -1698,10 +1729,12 @@ duk_ret_t ILibDuktape_fs_watcher_close(duk_context *ctx)
 
 #if defined(WIN32)
 	// On windows, we have to cancel pending I/O on the handle
-	int r = CancelIo(data->h);
-	ILibChain_RemoveWaitHandle(data->chain, data->overlapped.hEvent);
-	CloseHandle(data->h);
+	HANDLE handle = data->h;
 	data->h = NULL;
+	ILibChain_RemoveWaitHandle(data->chain, data->overlapped.hEvent);
+	ILibChain_CancelOverlapped(handle, &data->overlapped);
+	if (handle != NULL) { CloseHandle(handle); }
+	if (data->overlapped.hEvent != NULL) { CloseHandle(data->overlapped.hEvent); data->overlapped.hEvent = NULL; }
 #elif defined(_POSIX) && !defined(__APPLE__) && !defined(_FREEBSD)
 	// On Linux, we have to remove the watcher on the descriptor
 	ILibHashtable_Remove(data->linuxWatcher->watchTable, data->wd.p, NULL, 0);
@@ -1741,8 +1774,24 @@ duk_ret_t ILibDuktape_fs_watcher_close(duk_context *ctx)
 // Windows Callback for file watcher
 BOOL ILibDuktape_fs_watch_iocompletion(void *chain, HANDLE h, ILibWaitHandle_ErrorStatus errors, void *user)
 {
-	if (errors != ILibWaitHandle_ErrorStatus_NONE || !ILibMemory_CanaryOK(user)) { return(FALSE); }
+	if (!ILibMemory_CanaryOK(user)) { return(FALSE); }
 	ILibDuktape_fs_watcherData *data = (ILibDuktape_fs_watcherData*)user;
+	duk_context *ctx = data->ctx;
+	duk_idx_t top = duk_get_top(ctx);
+	DWORD transferred;
+	duk_push_heapptr(ctx, data->object);
+	duk_get_prop_string(ctx, -1, FS_WATCHER_DATA_PTR);
+	if (errors != ILibWaitHandle_ErrorStatus_NONE || !GetOverlappedResult(data->h, &data->overlapped, &transferred, FALSE))
+	{
+		duk_prepare_method_call(ctx, -2, "close");
+		if (duk_pcall_method(ctx, 0) != 0) { ILibDuktape_Process_UncaughtException(ctx); }
+		duk_pop(ctx);
+		ILibDuktape_EventEmitter_SetupEmit(ctx, data->object, "error");
+		duk_push_error_object(ctx, DUK_ERR_ERROR, "fs.watch(): Windows I/O wait failed");
+		if (duk_pcall_method(ctx, 2) != 0) { ILibDuktape_Process_UncaughtException(ctx); }
+		duk_set_top(ctx, top);
+		return(FALSE);
+	}
 	FILE_NOTIFY_INFORMATION *n = (FILE_NOTIFY_INFORMATION*)data->results;
 	char filename[4096];
 	int changed = 0, renamed = 0;
@@ -1811,17 +1860,23 @@ BOOL ILibDuktape_fs_watch_iocompletion(void *chain, HANDLE h, ILibWaitHandle_Err
 	memset(data->results, 0, sizeof(data->results));
 	if (data->h != NULL)
 	{
+		ResetEvent(data->overlapped.hEvent);
 		if (ReadDirectoryChangesW(data->h, data->results, sizeof(data->results), data->recursive, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_CREATION | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_LAST_ACCESS, NULL, &(data->overlapped), NULL) == 0)
 		{
-			duk_push_string(data->ctx, "fs.fsWatcher.change: Could not reset watcher");
-			ILibDuktape_Process_UncaughtException(data->ctx);
-			duk_pop(data->ctx);
+			duk_prepare_method_call(ctx, -2, "close");
+			if (duk_pcall_method(ctx, 0) != 0) { ILibDuktape_Process_UncaughtException(ctx); }
+			duk_pop(ctx);
+			ILibDuktape_EventEmitter_SetupEmit(ctx, data->object, "error");
+			duk_push_error_object(ctx, DUK_ERR_ERROR, "fs.fsWatcher.change: Could not reset watcher");
+			if (duk_pcall_method(ctx, 2) != 0) { ILibDuktape_Process_UncaughtException(ctx); }
+			duk_pop(ctx);
 		}
 		else
 		{
 			ret = TRUE;
 		}
 	}
+	duk_set_top(ctx, top);
 	return(ret);
 }
 #endif
@@ -2224,6 +2279,9 @@ duk_ret_t ILibDuktape_fs_watch(duk_context *ctx)
 
 	ILibDuktape_CreateInstanceMethod(ctx, "close", ILibDuktape_fs_watcher_close, 0);
 	ILibDuktape_EventEmitter_CreateEventEx(data->emitter, "change");
+#ifdef WIN32
+	ILibDuktape_EventEmitter_CreateEventEx(data->emitter, "error");
+#endif
 	ILibDuktape_CreateFinalizer(ctx, ILibDuktape_fs_watcher_finalizer);
 
 	for (i = 1; i < nargs; ++i)
@@ -2240,10 +2298,17 @@ duk_ret_t ILibDuktape_fs_watch(duk_context *ctx)
 #if defined(WIN32)
 	if ((data->overlapped.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL)) == NULL) { return(ILibDuktape_Error(ctx, "Could not create handle")); }
 	data->h = CreateFileW(path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
-	if (data->h == INVALID_HANDLE_VALUE) { return(ILibDuktape_Error(ctx, "fs.watch(): Invalid Path or Access Denied")); }
+	if (data->h == INVALID_HANDLE_VALUE)
+	{
+		data->h = NULL;
+		CloseHandle(data->overlapped.hEvent); data->overlapped.hEvent = NULL;
+		return(ILibDuktape_Error(ctx, "fs.watch(): Invalid Path or Access Denied"));
+	}
 
 	if (ReadDirectoryChangesW(data->h, data->results, sizeof(data->results), recursive, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_CREATION | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_LAST_ACCESS, NULL, &(data->overlapped), NULL) == 0)
 	{
+		CloseHandle(data->h); data->h = NULL;
+		CloseHandle(data->overlapped.hEvent); data->overlapped.hEvent = NULL;
 		return(ILibDuktape_Error(ctx, "fs.watch(): Error creating watcher"));
 	}
 	ILibChain_AddWaitHandle(data->chain, data->overlapped.hEvent, -1, ILibDuktape_fs_watch_iocompletion, data);
