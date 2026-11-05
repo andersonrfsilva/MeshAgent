@@ -268,6 +268,9 @@ char* ILibWrapper_SdpToBlock(char* sdp, int sdpLen, int *isActive, char **userna
 		{
 			ILibPopStack(&candidates);
 		}
+		free(lines);
+		*username = NULL;	// These pointed into 'lines'
+		*password = NULL;
 		return NULL;
     }
 
@@ -306,10 +309,14 @@ char* ILibWrapper_SdpToBlock(char* sdp, int sdpLen, int *isActive, char **userna
 		ptr += 6;
 	}
 
+	// The credentials are borrowed spans of the returned block (valid until it is freed, not NUL terminated; the byte before each is its length).
+	// Until now they pointed into 'lines', which is freed here.
+	*username = retVal + 7;
+	*password = retVal + 7 + usernameLen + 1;
+
 	ILibDestructParserResults(pr);
 	free(lines);
 	if(dtlshash!=NULL) {free(dtlshash);}
-	password = NULL;
 	return(retVal);
 }
 
@@ -755,7 +762,7 @@ int ILibWrapper_WebRTC_OnDataChannel(void *StunModule, void* WebRTCModule, unsig
 {
 	ILibWrapper_WebRTC_ConnectionStruct *obj = (ILibWrapper_WebRTC_ConnectionStruct*) ILibWebRTC_GetUserObjectFromDtlsSession(WebRTCModule);
 	ILibWrapper_WebRTC_DataChannel* dataChannel = NULL;
-	if (obj == NULL) { return(0); }
+	if (obj == NULL || ChannelNameLength < 0) { return(0); }
 	UNREFERENCED_PARAMETER(StunModule);
 
 	ILibSparseArray_Lock(obj->DataChannels);
@@ -766,7 +773,6 @@ int ILibWrapper_WebRTC_OnDataChannel(void *StunModule, void* WebRTCModule, unsig
 		dataChannel->parent = obj;
 		dataChannel->streamId = StreamId;
 		if((dataChannel->channelName = (char*)malloc(ChannelNameLength+1))==NULL){ILIBCRITICALEXIT(254);}
-		ChannelName[ChannelNameLength] = 0;
 		dataChannel->channelName[ChannelNameLength] = 0;
 		memcpy_s(dataChannel->channelName, ChannelNameLength + 1, ChannelName, ChannelNameLength);
 		ILibSparseArray_Add(obj->DataChannels, (int)StreamId, dataChannel);
@@ -1073,27 +1079,43 @@ int ILibWrapper_WebRTC_Connection_DoesPeerSupportUnreliableMode(ILibWrapper_WebR
 	return(ILibSCTP_DoesPeerSupportFeature(obj->dtlsSession, 0xC000));
 }
 
+// Converts 'offer' and, only if that succeeds, installs the new remote block together with its credential spans and frees the previous block once.
+// On failure the connection keeps its previous, still valid, remote offer. Returns 0 on failure.
+static int ILibWrapper_ReplaceRemoteOffer(ILibWrapper_WebRTC_ConnectionStruct *obj, char *offer, int offerLen, int *isActive)
+{
+	char *newUsername = NULL, *newPassword = NULL;
+	char *newBlock = ILibWrapper_SdpToBlock(offer, offerLen, isActive, &newUsername, &newPassword);
+	if (newBlock == NULL) { return(0); }
+
+	if (obj->remoteOfferBlock != NULL) { ILibMemory_Free(obj->remoteOfferBlock); ((int*)ILibMemory_Extra(newBlock))[0] = 1; }
+	obj->remoteOfferBlock = newBlock;
+	obj->remoteUsername = newUsername;		// Borrowed from newBlock
+	obj->remotePassword = newPassword;		// Borrowed from newBlock
+	return(1);
+}
+
 char* ILibWrapper_WebRTC_Connection_SetOffer(ILibWrapper_WebRTC_Connection connection, char* offer, int offerLen, ILibWrapper_WebRTC_OnConnectionCandidate onCandidates)
 {
 	ILibWrapper_WebRTC_ConnectionStruct *obj = (ILibWrapper_WebRTC_ConnectionStruct*) connection;
 	char* sdp;
 	int isActive;
 	char *un,*up;
+	char *newOfferBlock = NULL;
+	int newOfferBlockLen;
+	int hadLocalOffer = (obj->offerBlock != NULL); // Local credentials are only reused when a local offer already exists
 
-	if(obj->remoteOfferBlock!=NULL) {ILibMemory_Free(obj->remoteOfferBlock);}
-	if(obj->offerBlock!=NULL) {free(obj->offerBlock);}
-	
-	char *remoteOfferBlock = ILibWrapper_SdpToBlock(offer, offerLen, &isActive, &(obj->remoteUsername), &(obj->remotePassword));
-	if (remoteOfferBlock == NULL) { return(NULL); }
-
-	if (obj->remoteOfferBlock != NULL) { ILibMemory_Free(obj->remoteOfferBlock); ((int*)ILibMemory_Extra(remoteOfferBlock))[0] = 1; }
-	obj->remoteOfferBlock = remoteOfferBlock;
+	if (!ILibWrapper_ReplaceRemoteOffer(obj, offer, offerLen, &isActive)) { return(NULL); }
 
 	offer[offerLen] = 0;
 	ILibRemoteLogging_printf(ILibChainGetLogger(obj->mFactory->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_STUN_ICE, ILibRemoteLogging_Flags_VerbosityLevel_1, "[ILibWrapperWebRTC] Set ICE/Offer: <br/>%s", offer);
 
-	obj->offerBlockLen = ILibStun_SetIceOffer2(obj->mFactory->mStunModule, obj->remoteOfferBlock, (int)ILibMemory_Size(obj->remoteOfferBlock), obj->offerBlock != NULL ? obj->localUsername : NULL, obj->offerBlock != NULL ? 8 : 0, obj->offerBlock != NULL ? obj->localPassword : NULL, obj->offerBlock != NULL ? 32 : 0, &obj->offerBlock);
-	if (obj->offerBlockLen == 0) { return(NULL); }
+	newOfferBlockLen = ILibStun_SetIceOffer2(obj->mFactory->mStunModule, obj->remoteOfferBlock, (int)ILibMemory_Size(obj->remoteOfferBlock), hadLocalOffer ? obj->localUsername : NULL, hadLocalOffer ? 8 : 0, hadLocalOffer ? obj->localPassword : NULL, hadLocalOffer ? 32 : 0, &newOfferBlock);
+	if (newOfferBlockLen == 0) { return(NULL); }
+
+	// The previous local offer is no longer needed, so it is freed exactly once and replaced
+	if (obj->offerBlock != NULL) { free(obj->offerBlock); }
+	obj->offerBlock = newOfferBlock;
+	obj->offerBlockLen = newOfferBlockLen;
 
 	ILibWrapper_BlockToSDP(obj->offerBlock, obj->offerBlockLen, obj->isOfferInitiator, &un, &up, &sdp);
 
@@ -1327,4 +1349,38 @@ void ILibWrapper_WebRTC_ConnectionFactory_SetSimulatedLossPercentage(ILibWrapper
 	ILibSCTP_SetSimulatedInboundLossPercentage(((ILibWrapper_WebRTC_ConnectionFactoryStruct*)factory)->mStunModule, lossPercentage);
 }
 #endif
+#endif
+
+#ifdef ILIB_NATIVE_TESTS
+//
+// Native test seams. These exist only in the native test binary (-DILIB_NATIVE_TESTS) and are not part of the product API.
+//
+char* ILibNativeTest_SdpToBlock(char *sdp, int sdpLen, char **username, char **password)
+{
+	int isActive;
+	return(ILibWrapper_SdpToBlock(sdp, sdpLen, &isActive, username, password));
+}
+
+// A bare connection object, enough to own a remote offer
+void* ILibNativeTest_WrapperCreate(void)
+{
+	void *retVal = calloc(1, sizeof(ILibWrapper_WebRTC_ConnectionStruct));
+	if (retVal == NULL) { ILIBCRITICALEXIT(254); }
+	return(retVal);
+}
+int ILibNativeTest_WrapperReplaceRemoteOffer(void *connection, char *offer, int offerLen)
+{
+	int isActive;
+	return(ILibWrapper_ReplaceRemoteOffer((ILibWrapper_WebRTC_ConnectionStruct*)connection, offer, offerLen, &isActive));
+}
+char* ILibNativeTest_WrapperRemoteBlock(void *connection) { return(((ILibWrapper_WebRTC_ConnectionStruct*)connection)->remoteOfferBlock); }
+char* ILibNativeTest_WrapperRemoteUsername(void *connection) { return(((ILibWrapper_WebRTC_ConnectionStruct*)connection)->remoteUsername); }
+char* ILibNativeTest_WrapperRemotePassword(void *connection) { return(((ILibWrapper_WebRTC_ConnectionStruct*)connection)->remotePassword); }
+int ILibNativeTest_WrapperReplacementMarker(void *connection) { return(((int*)ILibMemory_Extra(((ILibWrapper_WebRTC_ConnectionStruct*)connection)->remoteOfferBlock))[0]); }
+void ILibNativeTest_WrapperDestroy(void *connection)
+{
+	ILibWrapper_WebRTC_ConnectionStruct *obj = (ILibWrapper_WebRTC_ConnectionStruct*)connection;
+	if (obj->remoteOfferBlock != NULL) { ILibMemory_Free(obj->remoteOfferBlock); }
+	free(obj);
+}
 #endif
