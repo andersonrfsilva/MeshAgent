@@ -636,20 +636,21 @@ function serviceExists(loc, params)
     {
         // On Windows, we need to cleanup the firewall rules associated with our install path
         process.stdout.write('   -> Checking firewall rules for previous installation... [0%]');
-        var p = require('win-firewall').getFirewallRulesAsync({ program: loc, noResult: true, minimal: true, timeout: 15000 });
+        var p = require('win-firewall').getFirewallRulesAsync({ program: loc, minimal: true, timeout: 15000 });
         p.on('progress', function (c)
         {
             process.stdout.write('\r   -> Checking firewall rules for previous installation... [' + c + ']');
         });
-        p.on('rule', function (r)
+        return p.then(function (rules)
         {
-            // Remove firewall entries for our install path
-            require('win-firewall').removeFirewallRule(r.DisplayName);
-        });
-        p.finally(function ()
-        {
+            // Remove firewall entries for our install path after enumeration succeeds.
+            if (rules.length > 0) { require('win-firewall').removeFirewallRule(rules); }
             process.stdout.write('\r   -> Checking firewall rules for previous installation... [DONE]\n');
             uninstallService(params);
+        }).then(null, function (e)
+        {
+            console.log('Firewall cleanup failed: ' + e);
+            process.exit(1);
         });
     }
     else
@@ -944,24 +945,22 @@ function agent_updaterVersion(updatePath)
 function win_clearfirewall(passthru)
 {
     process.stdout.write('Clearing firewall rules... [0%]');
-    var p = require('win-firewall').getFirewallRulesAsync({ program: process.execPath, noResult: true, minimal: true, timeout: 15000 });
+    var p = require('win-firewall').getFirewallRulesAsync({ program: process.execPath, minimal: true, timeout: 15000 });
     p.on('progress', function (c)
     {
         process.stdout.write('\rClearing firewall rules... [' + c + ']');
     });
-    p.on('rule', function (r)
+    var result = p.then(function (rules)
     {
-        require('win-firewall').removeFirewallRule(r.DisplayName);
-    });
-    p.finally(function ()
-    {
+        if (rules.length > 0) { require('win-firewall').removeFirewallRule(rules); }
         process.stdout.write('\rClearing firewall rules... [DONE]\n');
         if (passthru == null) { process.exit(); }
     });
-    if(passthru!=null)
+    if (passthru == null)
     {
-        return (p);
+        result.then(null, function (e) { console.log('Firewall cleanup failed: ' + e); process.exit(1); });
     }
+    return result;
 }
 
 // Windows Helper for enumerating Firewall Rules associated with our binary
@@ -991,7 +990,7 @@ function win_checkfirewall()
 function win_setfirewall()
 {
     var p = win_clearfirewall(true);
-    p.finally(function ()
+    return p.then(function ()
     {
         var rule =
             {
@@ -1007,7 +1006,7 @@ function win_setfirewall()
         require('win-firewall').addFirewallRule(rule);
         process.stdout.write('Adding firewall rules..... [DONE]\n');
         process.exit();
-    });
+    }).then(null, function (e) { console.log('Firewall setup failed: ' + e); process.exit(1); });
 
 }
 

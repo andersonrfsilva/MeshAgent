@@ -288,16 +288,27 @@ function getRulesCount()
 {
     return(getFirewallRules({count: true}));
 }
+function releaseEnumeration(p)
+{
+    OleAut.VariantClear(p.vvar);
+    if (p.enumerator.funcs) { p.enumerator.funcs.Release(p.enumerator.Deref()); }
+    if (p.rules.funcs) { p.rules.funcs.Release(p.rules.Deref()); }
+    p.NetFwPolicy2.funcs.Release(p.NetFwPolicy2);
+}
+
 function getFirewallRulesAsync2(p)
 {
     var hr;
     var rule, tmp;
+    var obj;
+    try
+    {
     OleAut.VariantClear(p.vvar);
 
     if (p.options.timeout != null && (Date.now() - p.startTime) > p.options.timeout)
     {
-        p.NetFwPolicy2.funcs.Release(p.NetFwPolicy2);
-        p.reject();
+        releaseEnumeration(p);
+        p.reject(new Error('Firewall enumeration timed out'));
         return;
     }
 
@@ -320,12 +331,12 @@ function getFirewallRulesAsync2(p)
         rule = GM.CreatePointer();
         tmp = p.vvar.Deref(8, GM.PointerSize);
         tmp.funcs = require('win-com').marshalFunctions(tmp.Deref(), UnknownFunctions);
-        hr = tmp.funcs.QueryInterface(tmp.Deref(), require('win-com').CLSIDFromString(IID_INetFwRule), rule);
+        checked(tmp.funcs.QueryInterface(tmp.Deref(), require('win-com').CLSIDFromString(IID_INetFwRule), rule), 'QueryInterface rule');
         rule.funcs = require('win-com').marshalFunctions(rule.Deref(), RuleFunctions);
         p.val.toBuffer().writeUInt32LE(0);
+        checked(rule.funcs.get_ApplicationName(rule.Deref(), p.val), 'get_ApplicationName');
 
-        if ((p.options && p.options.program && rule.funcs.get_ApplicationName(rule.Deref(), p.val).Val == 0 && p.val.Deref().Val != 0
-            && p.options.program.toLowerCase() == p.val.Deref().Wide2UTF8.toLowerCase()) || !p.options || !p.options.program)
+        if (!p.options.program || (p.val.Deref().Val != 0 && p.options.program.toLowerCase() == p.val.Deref().Wide2UTF8.toLowerCase()))
         {
             obj = {};
             if (p.val.Deref().Val != 0)
@@ -336,7 +347,9 @@ function getFirewallRulesAsync2(p)
             {
                 p.val.toBuffer().writeUInt32LE(0); if (rule.funcs.get_ApplicationName(rule.Deref(), p.val).Val == 0 && p.val.Deref().Val != 0) { obj.Program = p.val.Deref().Wide2UTF8; }
             }
-            p.val.toBuffer().writeUInt32LE(0); if (rule.funcs.get_Name(rule.Deref(), p.val).Val == 0 && p.val.Deref().Val != 0) { obj.DisplayName = p.val.Deref().Wide2UTF8; }
+            p.val.toBuffer().writeUInt32LE(0);
+            checked(rule.funcs.get_Name(rule.Deref(), p.val), 'get_Name');
+            if (p.val.Deref().Val != 0) { obj.DisplayName = p.val.Deref().Wide2UTF8; }
             if (!p.options.minimal)
             {
                 p.val.toBuffer().writeUInt32LE(0); if (rule.funcs.get_Description(rule.Deref(), p.val).Val == 0 && p.val.Deref().Val != 0) { obj.Description = p.val.Deref().Wide2UTF8; }
@@ -367,15 +380,23 @@ function getFirewallRulesAsync2(p)
             }
             p.emit('rule', obj);
             if (p.options.noResult != true) { p.arr.push(obj); }
-            p.arr.push(obj);
         }
         rule.funcs.Release(rule.Deref());
+        rule = null;
         setImmediate(getFirewallRulesAsync2, p);
     }
     else
     {
-        p.NetFwPolicy2.funcs.Release(p.NetFwPolicy2);
+        if (hr.Val != 1) { checked(hr, 'Next'); }
+        releaseEnumeration(p);
         p.resolve(p.options.noResult === true ? null : p.arr);
+    }
+    }
+    catch (e)
+    {
+        if (rule && rule.funcs) { rule.funcs.Release(rule.Deref()); }
+        releaseEnumeration(p);
+        p.reject(e);
     }
 }
 
@@ -438,21 +459,33 @@ function getFirewallRulesAsync(options)
         .createEvent('progress')
         .createEvent('rule');
 
-    ret.NetFwPolicy2.funcs.get_Rules(ret.NetFwPolicy2, ret.rules).Val;
+    try
+    {
+    checked(ret.NetFwPolicy2.funcs.get_Rules(ret.NetFwPolicy2, ret.rules), 'get_Rules');
     ret.rules.funcs = require('win-com').marshalFunctions(ret.rules.Deref(), RulesFunctions);
 
-    ret.rules.funcs.get__NewEnum(ret.rules.Deref(), unknown);
+    checked(ret.rules.funcs.get__NewEnum(ret.rules.Deref(), unknown), 'get__NewEnum');
     unknown.funcs = require('win-com').marshalFunctions(unknown.Deref(), UnknownFunctions);
-    unknown.funcs.QueryInterface(unknown.Deref(), require('win-com').CLSIDFromString(IID_IEnumVARIANT), ret.enumerator);
+    checked(unknown.funcs.QueryInterface(unknown.Deref(), require('win-com').CLSIDFromString(IID_IEnumVARIANT), ret.enumerator), 'QueryInterface enumerator');
     ret.enumerator.funcs = require('win-com').marshalFunctions(ret.enumerator.Deref(), EnumVariantFunctions);
 
     var count = GM.CreateVariable(4);
-    ret.rules.funcs.get_Count(ret.rules.Deref(), count).Val;
+    checked(ret.rules.funcs.get_Count(ret.rules.Deref(), count), 'get_Count');
     ret.count = count.toBuffer().readInt32LE();
 
     ret.startTime = Date.now();
 
     setImmediate(getFirewallRulesAsync2, ret);
+    }
+    catch (e)
+    {
+        releaseEnumeration(ret);
+        ret.reject(e);
+    }
+    finally
+    {
+        if (unknown.funcs) { unknown.funcs.Release(unknown.Deref()); }
+    }
 
     return (ret);
 }
@@ -475,26 +508,28 @@ function getFirewallRules(options)
     var NetFwPolicy2 = require('win-com').createInstance(require('win-com').CLSIDFromString(CLSID_NetFwPolicy2), require('win-com').IID_IUnknown);
     NetFwPolicy2.funcs = require('win-com').marshalFunctions(NetFwPolicy2, FirewallFunctions);
 
-    hr = NetFwPolicy2.funcs.get_Rules(NetFwPolicy2, rules).Val;
+    var complete = false;
+    try
+    {
+    checked(NetFwPolicy2.funcs.get_Rules(NetFwPolicy2, rules), 'get_Rules');
     rules.funcs = require('win-com').marshalFunctions(rules.Deref(), RulesFunctions);
 
     var count = GM.CreateVariable(4);
-    hr = rules.funcs.get_Count(rules.Deref(), count).Val;
+    checked(rules.funcs.get_Count(rules.Deref(), count), 'get_Count');
     console.info1('Number of Rules: ' + count.toBuffer().readInt32LE());
 
     if (options && options.count === true)
     {
         var ret = count.toBuffer().readInt32LE();
-        NetFwPolicy2.funcs.Release(NetFwPolicy2);
         return (ret);
     }
 
-    hr = rules.funcs.get__NewEnum(rules.Deref(), unknown);
+    checked(rules.funcs.get__NewEnum(rules.Deref(), unknown), 'get__NewEnum');
     unknown.funcs = require('win-com').marshalFunctions(unknown.Deref(), UnknownFunctions);
-    hr = unknown.funcs.QueryInterface(unknown.Deref(), require('win-com').CLSIDFromString(IID_IEnumVARIANT), enumerator);
+    checked(unknown.funcs.QueryInterface(unknown.Deref(), require('win-com').CLSIDFromString(IID_IEnumVARIANT), enumerator), 'QueryInterface enumerator');
     enumerator.funcs = require('win-com').marshalFunctions(enumerator.Deref(), EnumVariantFunctions);
 
-    var ii = 0; jj = 0;
+    hr = { Val: 0 };
     while (hr.Val == 0)
     {
         OleAut.VariantClear(vvar);
@@ -505,10 +540,11 @@ function getFirewallRules(options)
             rule = GM.CreatePointer();
             tmp = vvar.Deref(8, GM.PointerSize);
             tmp.funcs = require('win-com').marshalFunctions(tmp.Deref(), UnknownFunctions);
-            hr = tmp.funcs.QueryInterface(tmp.Deref(), require('win-com').CLSIDFromString(IID_INetFwRule), rule);
+            checked(tmp.funcs.QueryInterface(tmp.Deref(), require('win-com').CLSIDFromString(IID_INetFwRule), rule), 'QueryInterface rule');
             rule.funcs = require('win-com').marshalFunctions(rule.Deref(), RuleFunctions);
-            if ((options && options.program && rule.funcs.get_ApplicationName(rule.Deref(), val).Val == 0 && val.Deref().Val != 0
-                && options.program.toLowerCase() == val.Deref().Wide2UTF8.toLowerCase()) || !options || !options.program)
+            val.toBuffer().writeUInt32LE(0);
+            checked(rule.funcs.get_ApplicationName(rule.Deref(), val), 'get_ApplicationName');
+            if (!options || !options.program || (val.Deref().Val != 0 && options.program.toLowerCase() == val.Deref().Wide2UTF8.toLowerCase()))
             {
                 obj = {};
                 obj._rule = rule;
@@ -521,7 +557,9 @@ function getFirewallRules(options)
                 {
                     val.toBuffer().writeUInt32LE(0); if (rule.funcs.get_ApplicationName(rule.Deref(), val).Val == 0 && val.Deref().Val != 0) { obj.Program = val.Deref().Wide2UTF8; }
                 }
-                val.toBuffer().writeUInt32LE(0); if (rule.funcs.get_Name(rule.Deref(), val).Val == 0 && val.Deref().Val != 0) { obj.DisplayName = val.Deref().Wide2UTF8; }
+                val.toBuffer().writeUInt32LE(0);
+                checked(rule.funcs.get_Name(rule.Deref(), val), 'get_Name');
+                if (val.Deref().Val != 0) { obj.DisplayName = val.Deref().Wide2UTF8; }
                 val.toBuffer().writeUInt32LE(0); if (rule.funcs.get_Description(rule.Deref(), val).Val == 0 && val.Deref().Val != 0) { obj.Description = val.Deref().Wide2UTF8; }
                 val.toBuffer().writeUInt32LE(0); if (rule.funcs.get_LocalPorts(rule.Deref(), val).Val == 0 && val.Deref().Val != 0) { obj.LocalPorts = val.Deref().Wide2UTF8; }
                 val.toBuffer().writeUInt32LE(0); if (rule.funcs.get_RemotePorts(rule.Deref(), val).Val == 0 && val.Deref().Val != 0) { obj.RemotePorts = val.Deref().Wide2UTF8; }
@@ -548,95 +586,157 @@ function getFirewallRules(options)
                 val.toBuffer().writeUInt32LE(0); if (rule.funcs.get_EdgeTraversal(rule.Deref(), val).Val == 0) { obj.EdgeTraversalPolicy = val.Deref(0, 2).toBuffer().readInt16LE() != 0 ? 'Allow' : 'Block'; }
                 val.toBuffer().writeUInt32LE(0); if (rule.funcs.get_Profiles(rule.Deref(), val).Val == 0) { obj.Profile = ProfileMaskToString(val.toBuffer().readUInt32LE()); }
                 ret.push(obj);
+                rule = null;
             }
+            else { rule.funcs.Release(rule.Deref()); rule = null; }
         }
     }
 
-    NetFwPolicy2.funcs.Release(NetFwPolicy2);
-    return (ret);
+    if (hr.Val != 1) { checked(hr, 'Next'); }
+    complete = true;
+    return ret;
+    }
+    finally
+    {
+        OleAut.VariantClear(vvar);
+        if (rule && rule.funcs) { rule.funcs.Release(rule.Deref()); }
+        if (!complete && Array.isArray(ret))
+        {
+            for (var i = 0; i < ret.length; ++i) { ret[i]._rule.funcs.Release(ret[i]._rule.Deref()); }
+        }
+        if (enumerator.funcs) { enumerator.funcs.Release(enumerator.Deref()); }
+        if (unknown.funcs) { unknown.funcs.Release(unknown.Deref()); }
+        if (rules.funcs) { rules.funcs.Release(rules.Deref()); }
+        NetFwPolicy2.funcs.Release(NetFwPolicy2);
+    }
+}
+
+function checked(hr, operation)
+{
+    if (hr.Val != 0) { throw new Error('Firewall ' + operation + ' failed: ' + hr.Val); }
+}
+
+function nonempty(value)
+{
+    return typeof value == 'string' && value.trim().length > 0;
+}
+
+function validateSelection(arg, allowName)
+{
+    if (Array.isArray(arg))
+    {
+        if (arg.length == 0) { throw new Error('Empty firewall selection'); }
+        for (var i = 0; i < arg.length; ++i)
+        {
+            if (!arg[i] || !nonempty(arg[i].DisplayName) || !nonempty(arg[i].Program))
+            {
+                throw new Error('Invalid firewall rule identity');
+            }
+        }
+    }
+    else if (!(allowName && nonempty(arg)) && !(arg && typeof arg == 'object' && nonempty(arg.program)))
+    {
+        throw new Error('Explicit firewall selection required');
+    }
 }
 
 function disableFirewallRules(arg)
 {
-    if(!Array.isArray(arg))
-    {
-        disableFirewallRules(getFirewallRules(arg));
-        return;
-    }
-
-    var h = 0;
-    for(var i in arg)
-    {
-        h |= arg[i]._rule.funcs.put_Enabled(arg[i]._rule.Deref(), 0).Val;
-    }
-    if (h != 0) { throw ('Error disabling rules'); }
+    setFirewallRulesEnabled(arg, false);
 }
 function enableFirewallRules(arg)
 {
-    if (!Array.isArray(arg))
-    {
-        enableFirewallRules(getFirewallRules(arg));
-        return;
-    }
-
-    var h = 0;
-    for (var i in arg)
-    {
-        h |= arg[i]._rule.funcs.put_Enabled(arg[i]._rule.Deref(), -1).Val;
-    }
-    if (h != 0) { throw ('Error enabling rules'); }
+    setFirewallRulesEnabled(arg, true);
 }
+function setFirewallRulesEnabled(arg, enabled)
+{
+    validateSelection(arg, true);
+    var rules = getFirewallRules(Array.isArray(arg) || typeof arg == 'string' ? null : { program: arg.program });
+    try
+    {
+        for (var i = 0; i < rules.length; ++i)
+        {
+            var selected = typeof arg == 'string' ? rules[i].DisplayName == arg : !Array.isArray(arg);
+            if (Array.isArray(arg))
+            {
+                for (var j = 0; j < arg.length; ++j)
+                {
+                    if (rules[i].DisplayName == arg[j].DisplayName && (rules[i].Program || '').toLowerCase() == arg[j].Program.toLowerCase()) { selected = true; break; }
+                }
+            }
+            if (selected) { checked(rules[i]._rule.funcs.put_Enabled(rules[i]._rule.Deref(), enabled ? -1 : 0), 'put_Enabled'); }
+        }
+    }
+    finally
+    {
+        for (var k = 0; k < rules.length; ++k) { rules[k]._rule.funcs.Release(rules[k]._rule.Deref()); }
+    }
+}
+
 function removeFirewallRule(arg)
 {
-    var ret = false;
-
-    if (Array.isArray(arg))
+    validateSelection(arg, true);
+    var all = getFirewallRules();
+    var names = [];
+    var policy, rules;
+    try
     {
-        for(var i in arg)
+        for (var i = 0; i < all.length; ++i)
         {
-            if (removeFirewallRule(arg[i].DisplayName)) { ret = true; }
-        }
-        return (ret);
-    }
-    if (typeof (arg) == 'string')
-    {
-        var num;
-        var count = GM.CreateVariable(4);
-        var rules = GM.CreatePointer();
-        var NetFwPolicy2 = require('win-com').createInstance(require('win-com').CLSIDFromString(CLSID_NetFwPolicy2), require('win-com').IID_IUnknown);
-        NetFwPolicy2.funcs = require('win-com').marshalFunctions(NetFwPolicy2, FirewallFunctions);
-
-        hr = NetFwPolicy2.funcs.get_Rules(NetFwPolicy2, rules).Val;
-        rules.funcs = require('win-com').marshalFunctions(rules.Deref(), RulesFunctions);
-        hr = rules.funcs.get_Count(rules.Deref(), count).Val; num = count.toBuffer().readInt32LE();
-        hr = rules.funcs.Remove(rules.Deref(), GM.CreateVariable(arg, { wide: true }));
-        
-        if(hr.Val == 0)
-        {
-            count.toBuffer().writeUInt32LE(0);
-            hr = rules.funcs.get_Count(rules.Deref(), count).Val;
-            if(count.toBuffer().readInt32LE()<num)
+            var selected = typeof arg == 'string' ? all[i].DisplayName == arg :
+                !Array.isArray(arg) && (all[i].Program || '').toLowerCase() == arg.program.toLowerCase();
+            if (Array.isArray(arg))
             {
-                ret = true;
+                for (var j = 0; j < arg.length; ++j)
+                {
+                    if (all[i].DisplayName == arg[j].DisplayName && (all[i].Program || '').toLowerCase() == arg[j].Program.toLowerCase()) { selected = true; break; }
+                }
             }
+            if (!selected) { continue; }
+            for (var k = 0; k < all.length; ++k)
+            {
+                if (i != k && all[k].DisplayName == all[i].DisplayName) { throw new Error('Ambiguous firewall rule name: ' + all[i].DisplayName); }
+            }
+            names.push(all[i].DisplayName);
         }
-        NetFwPolicy2.funcs.Release(NetFwPolicy2);
-        return (ret);
+        if (names.length == 0) { return false; }
+        policy = require('win-com').createInstance(require('win-com').CLSIDFromString(CLSID_NetFwPolicy2), require('win-com').IID_IUnknown);
+        policy.funcs = require('win-com').marshalFunctions(policy, FirewallFunctions);
+        rules = GM.CreatePointer();
+        checked(policy.funcs.get_Rules(policy, rules), 'get_Rules');
+        rules.funcs = require('win-com').marshalFunctions(rules.Deref(), RulesFunctions);
+        for (var n = 0; n < names.length; ++n)
+        {
+            checked(rules.funcs.Remove(rules.Deref(), GM.CreateVariable(names[n], { wide: true })), 'Remove');
+        }
+        return true;
     }
-    else
+    finally
     {
-        return(removeFirewallRule(getFirewallRules(arg)));
+        if (rules && rules.funcs) { rules.funcs.Release(rules.Deref()); }
+        if (policy && policy.funcs) { policy.funcs.Release(policy); }
+        for (var r = 0; r < all.length; ++r) { all[r]._rule.funcs.Release(all[r]._rule.Deref()); }
     }
 }
 function addFirewallRule(rule)
 {
-    if (!rule || !rule.DisplayName || !rule.direction || !rule.Program || !rule.Protocol || !rule.Profile)
+    if (!rule || !nonempty(rule.DisplayName) || !nonempty(rule.direction) || !nonempty(rule.Program) || !nonempty(rule.Profile))
     {
-        throw ('Invalid Arguments');
+        throw new Error('Invalid Arguments');
     }
-    if (rule.direction.toLowerCase() != 'inbound' && rule.direction.toLowerCase() != 'outbount') { throw ('Invalid Direction'); }   
-    if (typeof (rule.Protocol) == 'number' && (rule.Protocol < 0 || rule.Protocol > protocolNumbers.length)) { throw ('Invalid Protocol'); }
-    if (typeof (rule.Protocol) == 'string' && (protocolNumbers.findIndex(function (v) { return (v == rule.Protocol); }) < 0)) { throw ('Invalid Protocol'); }
+    if (rule.direction.toLowerCase() != 'inbound' && rule.direction.toLowerCase() != 'outbound') { throw new Error('Invalid Direction'); }
+    if (typeof rule.Protocol == 'number')
+    {
+        if (rule.Protocol < 0 || rule.Protocol >= protocolNumbers.length || Math.floor(rule.Protocol) != rule.Protocol) { throw new Error('Invalid Protocol'); }
+    }
+    else if (typeof rule.Protocol != 'string' || !nonempty(rule.Protocol) || protocolNumbers.indexOf(rule.Protocol) < 0) { throw new Error('Invalid Protocol'); }
+    var edge = rule.EdgeTraversalPolicy;
+    if (edge != null && typeof edge != 'boolean')
+    {
+        if (typeof edge != 'string' || (edge.toLowerCase() != 'allow' && edge.toLowerCase() != 'block')) { throw new Error('Invalid EdgeTraversalPolicy'); }
+        edge = edge.toLowerCase() == 'allow';
+    }
+    if (rule.Action != null && (typeof rule.Action != 'string' || ['allow', 'block'].indexOf(rule.Action.toLowerCase()) < 0)) { throw new Error('Invalid Action'); }
 
     var hr;
     var rules = GM.CreatePointer();
@@ -657,31 +757,34 @@ function addFirewallRule(rule)
                 break;
         }
     }
-    var newrule = require('win-com').createInstance(require('win-com').CLSIDFromString(CLSID_NetFwRule), require('win-com').IID_IUnknown);
-    newrule.funcs = require('win-com').marshalFunctions(newrule, RuleFunctions);
-
-    hr = newrule.funcs.put_Name(newrule, GM.CreateVariable(rule.DisplayName, { wide: true }));
-    hr = newrule.funcs.put_Direction(newrule, rule.direction.toLowerCase() == 'inbound' ? 1 : 2);
-    hr = newrule.funcs.put_ApplicationName(newrule, GM.CreateVariable(rule.Program, { wide: true }));
-    if (rule.Description) { hr = newrule.funcs.put_Description(newrule, GM.CreateVariable(rule.Description, { wide: true })); }
-    if (rule.EdgeTraversalPolicy != null) { hr = newrule.funcs.put_EdgeTraversal(newrule, rule.EdgeTraversalPolicy ? -1 : 0); }
-    if (rule.Enabled != null) { hr = newrule.funcs.put_Enabled(newrule, rule.Enabled ? -1 : 0); }
-    hr = newrule.funcs.put_Protocol(newrule, typeof (rule.Protocol) == 'number' ? rule.Protocol : protocolNumbers.findIndex(function (v) { return (v == rule.Protocol); }));
-    hr = newrule.funcs.put_Profiles(newrule, profile);
-    if (rule.LocalPort) { hr = newrule.funcs.put_LocalPorts(newrule, GM.CreateVariable(rule.LocalPort, { wide: true })); }
-    if (rule.RemotePort) { hr = newrule.funcs.put_RemotePorts(newrule, GM.CreateVariable(rule.RemotePort, { wide: true })); }
-
-
-    var NetFwPolicy2 = require('win-com').createInstance(require('win-com').CLSIDFromString(CLSID_NetFwPolicy2), require('win-com').IID_IUnknown);
-    NetFwPolicy2.funcs = require('win-com').marshalFunctions(NetFwPolicy2, FirewallFunctions);
-
-    hr = NetFwPolicy2.funcs.get_Rules(NetFwPolicy2, rules).Val;
-    rules.funcs = require('win-com').marshalFunctions(rules.Deref(), RulesFunctions);
-
-    hr = rules.funcs.Add(rules.Deref(), newrule);
-
-    newrule.funcs.Release(newrule);
-    rules.funcs.Release(rules.Deref());
+    var newrule, NetFwPolicy2;
+    try
+    {
+        newrule = require('win-com').createInstance(require('win-com').CLSIDFromString(CLSID_NetFwRule), require('win-com').IID_IUnknown);
+        newrule.funcs = require('win-com').marshalFunctions(newrule, RuleFunctions);
+        checked(newrule.funcs.put_Name(newrule, GM.CreateVariable(rule.DisplayName, { wide: true })), 'put_Name');
+        checked(newrule.funcs.put_Direction(newrule, rule.direction.toLowerCase() == 'inbound' ? 1 : 2), 'put_Direction');
+        checked(newrule.funcs.put_ApplicationName(newrule, GM.CreateVariable(rule.Program, { wide: true })), 'put_ApplicationName');
+        if (rule.Description) { checked(newrule.funcs.put_Description(newrule, GM.CreateVariable(rule.Description, { wide: true })), 'put_Description'); }
+        if (edge != null) { checked(newrule.funcs.put_EdgeTraversal(newrule, edge ? -1 : 0), 'put_EdgeTraversal'); }
+        if (rule.Enabled != null) { checked(newrule.funcs.put_Enabled(newrule, rule.Enabled ? -1 : 0), 'put_Enabled'); }
+        if (rule.Action != null) { checked(newrule.funcs.put_Action(newrule, rule.Action.toLowerCase() == 'allow' ? 1 : 0), 'put_Action'); }
+        checked(newrule.funcs.put_Protocol(newrule, typeof rule.Protocol == 'number' ? rule.Protocol : protocolNumbers.indexOf(rule.Protocol)), 'put_Protocol');
+        checked(newrule.funcs.put_Profiles(newrule, profile), 'put_Profiles');
+        if (rule.LocalPort) { checked(newrule.funcs.put_LocalPorts(newrule, GM.CreateVariable(rule.LocalPort, { wide: true })), 'put_LocalPorts'); }
+        if (rule.RemotePort) { checked(newrule.funcs.put_RemotePorts(newrule, GM.CreateVariable(rule.RemotePort, { wide: true })), 'put_RemotePorts'); }
+        NetFwPolicy2 = require('win-com').createInstance(require('win-com').CLSIDFromString(CLSID_NetFwPolicy2), require('win-com').IID_IUnknown);
+        NetFwPolicy2.funcs = require('win-com').marshalFunctions(NetFwPolicy2, FirewallFunctions);
+        checked(NetFwPolicy2.funcs.get_Rules(NetFwPolicy2, rules), 'get_Rules');
+        rules.funcs = require('win-com').marshalFunctions(rules.Deref(), RulesFunctions);
+        checked(rules.funcs.Add(rules.Deref(), newrule), 'Add');
+    }
+    finally
+    {
+        if (newrule && newrule.funcs) { newrule.funcs.Release(newrule); }
+        if (rules.funcs) { rules.funcs.Release(rules.Deref()); }
+        if (NetFwPolicy2 && NetFwPolicy2.funcs) { NetFwPolicy2.funcs.Release(NetFwPolicy2); }
+    }
 }
 
 //attachDebugger({ webport: 9995, wait: true }).then(console.log, console.log);
