@@ -126,6 +126,8 @@ JS_ENGINE_CONTEXT MeshAgent_JavaCore_ContextGuid = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0
 extern int ILibInflate(char *buffer, size_t bufferLen, char *decompressed, size_t *decompressedLen, uint32_t crc);
 #define Agent2PingData(ptr) ((void*)((char*)(ptr)+1))
 #define PingData2Agent(data) ((MeshAgentHostContainer*)((char*)(data)-1))
+#define Agent2GcData(ptr) ((void*)((char*)(ptr)+2))
+#define GcData2Agent(data) ((MeshAgentHostContainer*)((char*)(data)-2))
 #ifndef MICROSTACK_NOTLS
 extern void ILibDuktape_TLS_X509_PUSH(duk_context *ctx, X509* cert);
 #endif
@@ -3616,7 +3618,7 @@ void MeshServer_ProcessCommand(ILibWebClient_StateObject WebStateObject, MeshAge
 #ifdef WIN32
 				Sleep(100); 
 #else
-				sleep(100);
+				usleep(100000);
 #endif
 			}
 
@@ -3650,7 +3652,7 @@ void MeshServer_ControlChannel_IdleTimeout_PongTimeout(void *object)
 		printf("AgentCore/MeshServer_ControlChannel_IdleTimeout(): PONG TIMEOUT\n");
 		ILIBLOGMESSAGEX("AgentCore/MeshServer_ControlChannel_IdleTimeout(): PONG TIMEOUT");
 	}
-	ILibWebClient_Disconnect(agent->controlChannel);
+	if (agent->controlChannel != NULL) { ILibWebClient_Disconnect(agent->controlChannel); }
 	agent->controlChannel = NULL;
 }
 void MeshServer_ControlChannel_IdleTimeout(ILibWebClient_StateObject WebStateObject, void *user)
@@ -3894,6 +3896,7 @@ void MeshServer_OnResponse(ILibWebClient_StateObject WebStateObject, int Interru
 			break;
 		}
 		case ILibWebClient_ReceiveStatus_Complete: // Disconnection
+			ILibLifeTime_Remove(ILibGetBaseTimer(agent->chain), Agent2PingData(agent));
 			if (agent->controlChannelDebug != 0)
 			{
 				printf("Control Channel Disconnected [%d]...\n", ILibWebClient_GetDescriptorValue_FromStateObject(WebStateObject));
@@ -6350,7 +6353,7 @@ static size_t g_meshCoreGcMark = 0;
 #define MESHAGENT_GC_GROWTH_BYTES (1024 * 1024)
 void MeshAgent_HeapGcTimerSink(void *object)
 {
-	MeshAgentHostContainer *agent = (MeshAgentHostContainer*)object;
+	MeshAgentHostContainer *agent = GcData2Agent(object);
 	if (agent == NULL || agent->chain == NULL || ILibIsChainBeingDestroyed(agent->chain)) { return; }
 	if (agent->meshCoreCtx != NULL && duk_ctx_is_alive(agent->meshCoreCtx) && !duk_ctx_shutting_down(agent->meshCoreCtx))
 	{
@@ -6372,7 +6375,7 @@ void MeshAgent_HeapGcTimerSink(void *object)
 			g_meshCoreGcMark = total;	// heap shrank (e.g. core restart); re-baseline downward
 		}
 	}
-	ILibLifeTime_AddEx(ILibGetBaseTimer(agent->chain), agent, 2000, MeshAgent_HeapGcTimerSink, NULL);
+	ILibLifeTime_AddEx(ILibGetBaseTimer(agent->chain), Agent2GcData(agent), 2000, MeshAgent_HeapGcTimerSink, NULL);
 }
 
 int MeshAgent_Start(MeshAgentHostContainer *agentHost, int paramLen, char **param)
@@ -6478,7 +6481,7 @@ int MeshAgent_Start(MeshAgentHostContainer *agentHost, int paramLen, char **para
 
 	// Keep the script heap bounded against short-lived spawn churn (see MeshAgent_HeapGcTimerSink).
 	g_meshCoreGcMark = 0;
-	ILibLifeTime_AddEx(ILibGetBaseTimer(agentHost->chain), agentHost, 2000, MeshAgent_HeapGcTimerSink, NULL);
+	ILibLifeTime_AddEx(ILibGetBaseTimer(agentHost->chain), Agent2GcData(agentHost), 2000, MeshAgent_HeapGcTimerSink, NULL);
 
 	// Check to see if we are running as just a JavaScript Engine
 	if (agentHost->meshCoreCtx_embeddedScript != NULL || (paramLen >= 2 && ILibString_EndsWith(param[1], -1, ".js", 3) != 0) || (paramLen >= 2 && ILibString_EndsWith(param[1], -1, ".zip", 4) != 0))
@@ -6646,7 +6649,15 @@ void MeshAgent_Destroy(MeshAgentHostContainer* agent)
 #endif
 
 	if (agent->masterDb != NULL) { ILibSimpleDataStore_Close(agent->masterDb); agent->masterDb = NULL; }
-	if (agent->chain != NULL) { ILibChain_DestroyEx(agent->chain); agent->chain = NULL; }
+	if (agent->chain != NULL)
+	{
+		void *baseTimer = ILibGetBaseTimer(agent->chain);
+		ILibLifeTime_Remove(baseTimer, agent);
+		ILibLifeTime_Remove(baseTimer, Agent2PingData(agent));
+		ILibLifeTime_Remove(baseTimer, Agent2GcData(agent));
+		ILibChain_DestroyEx(agent->chain);
+		agent->chain = NULL;
+	}
 	if (agent->multicastDiscoveryKey != NULL) { free(agent->multicastDiscoveryKey); agent->multicastDiscoveryKey = NULL; }
 	if (agent->multicastServerUrl != NULL) { free(agent->multicastServerUrl); agent->multicastServerUrl = NULL; }
 	if (agent->meshServiceName != NULL) { ILibMemory_Free(agent->meshServiceName); agent->meshServiceName = NULL; }

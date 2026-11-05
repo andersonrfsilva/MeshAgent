@@ -102,6 +102,7 @@ int main(void)
 	test_base64_roundtrip();
 	test_xml_malformed();
 	test_datastore();
+	test_timer_identity();
 
 	if (failures != 0) { printf("%d check(s) failed\n", failures); }
 	return failures == 0 ? 0 : 1;
