@@ -22,6 +22,7 @@ public static class Pipe019 {
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool LogonUser(string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern SafeFileHandle CreateNamedPipe(string path, uint mode, uint pipeMode, uint count, uint outSize, uint inSize, uint timeout, IntPtr sa);
     [DllImport("kernel32.dll", SetLastError=true)] static extern bool ReadFile(SafeFileHandle h, byte[] b, uint n, out uint done, IntPtr ov);
     [DllImport("kernel32.dll", SetLastError=true)] static extern bool WriteFile(SafeFileHandle h, byte[] b, uint n, out uint done, IntPtr ov);
     public static RawSecurityDescriptor Security(string path) {
@@ -47,6 +48,10 @@ public static class Pipe019 {
         if(!LogonUser(user,".",password,2,0,out token)) throw new Win32Exception(Marshal.GetLastWin32Error());
         using(token) using(WindowsImpersonationContext context=WindowsIdentity.Impersonate(token.DangerousGetHandle())) {
             if(new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)) throw new Exception("Test account is administrator");
+            using(SafeFileHandle duplicate=CreateNamedPipe(path,3,8,2,4096,4096,0,IntPtr.Zero)) {
+                int error=Marshal.GetLastWin32Error();
+                if(!duplicate.IsInvalid||error!=5) throw new Exception("Ordinary account could create instance or unexpected error: "+error);
+            }
             using(SafeFileHandle h=Open(path)) { Exchange(h); }
         }
     }
