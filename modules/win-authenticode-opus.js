@@ -105,7 +105,10 @@ function read(path)
 }
 function locked(uri)
 {
-    var f = require('http').parseUri(uri);
+    var f;
+    try { f = require('http').parseUri(uri); }
+    catch (e) { throw ('Invalid signature lock metadata'); }
+    if (f == null || typeof f.path != 'string') { throw ('Invalid signature lock metadata'); }
     var q = f.path.split('?').pop().split(',');
     while (q.length > 0)
     {
@@ -116,6 +119,7 @@ function locked(uri)
             {
                 return ({ dns: f.host, id: tokens[1] });
             }           
+            throw ('Invalid signature lock metadata');
         }
     }
     return (null);
@@ -137,23 +141,25 @@ function checkMSH()
     if(value!=null)
     {
         var msh = _MSH();
-        if(msh!=null)
+        if (msh == null || typeof msh.MeshServer != 'string' || msh.MeshServer.trim() == '' ||
+            typeof msh.ServerID != 'string' || msh.ServerID.trim() == '')
         {
-            if(msh.MeshServer && msh.ServerID)
-            {
-                var res1 = require('http').parseUri(msh.MeshServer);
-                if(res1!=null)
-                {
-                    if(res1.host.toLowerCase() != value.dns.toLowerCase())
-                    {
-                        throw ('DNS MISMATCH in Configuration, LOCKED to: ' + value.dns);
-                    }
-                    if(msh.ServerID.toLowerCase() != value.id.toLowerCase())
-                    {
-                        throw ('ServerID MISMATCH in Configuration, LOCKED to: ' + value.id);
-                    }
-                }
-            }
+            throw ('Missing signed configuration fields');
+        }
+        var res1;
+        try { res1 = require('http').parseUri(msh.MeshServer); }
+        catch (e) { throw ('Invalid signed configuration URI'); }
+        if (res1 == null || typeof res1.host != 'string' || res1.host == '')
+        {
+            throw ('Invalid signed configuration URI');
+        }
+        if (res1.host.toLowerCase() != value.dns.toLowerCase())
+        {
+            throw ('DNS mismatch in signed configuration');
+        }
+        if (msh.ServerID.toLowerCase() != value.id.toLowerCase())
+        {
+            throw ('ServerID mismatch in signed configuration');
         }
     }
 }
