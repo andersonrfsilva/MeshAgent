@@ -809,7 +809,8 @@ static WCHAR *ILibProcessPipe_EncodeArguments(char * const *arguments)
 				while (repeat-- != 0) { ILIB_ARG_CHAR('\\'); }
 				if (*cursor == 0) { break; }
 				if (*cursor == '"') { ILIB_ARG_CHAR('\\'); }
-				ILIB_ARG_CHAR(*cursor++);
+				ILIB_ARG_CHAR(*cursor);
+				++cursor;
 			}
 			if (quote) { ILIB_ARG_CHAR('"'); }
 		}
