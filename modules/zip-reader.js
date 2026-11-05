@@ -13,85 +13,91 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
-var EOCDR = 101010256;
-var CDR = 33639248;
-var LFR = 67324752;
-
 var promise = require('promise');
 var duplex = require('stream').Duplex;
+var zv = require('zip-reader-validate');
+
+//
+// Extraction is lexically contained: entry names are validated by zip-reader-validate before
+// any filesystem side effect. This does not defend against a symlink that already exists in
+// (or is planted concurrently into) the destination tree; extract into a fresh, trusted folder.
+//
 
 function checkFolderPath(dest)
 {
-    if (process.platform == 'win32')
-    {
-        dest = dest.split('/').join('\\');
-    }
-    else
-    {
-        dest = dest.split('\\').join('/');
-    }
-    var tokens = dest.split(process.platform == 'win32' ? '\\' : '/');
-    
+    var sep = (process.platform == 'win32' ? '\\' : '/');
+    var tokens = dest.split(sep);
+
     var base = tokens.shift();
     while(tokens.length > 1)
     {
-        base += ((process.platform == 'win32' ? '\\' : '/') + tokens.shift());
+        base += (sep + tokens.shift());
         if(!require('fs').existsSync(base))
         {
             require('fs').mkdirSync(base);
         }
     }
 }
+
+// Single failure path for extraction: stop the active streams, close the source, reject once.
+function extractFail(p, err)
+{
+    if (p._settled) { return; }
+    p._settled = true;
+    try { if (p._stream && p._output && p._stream.unpipe) { p._stream.unpipe(p._output); } } catch (x) { }
+    try { if (p._output && p._output.destroy) { p._output.destroy(); } } catch (x) { }
+    try { p.source.close(); } catch (x) { }
+    p._rej(err);
+}
+
 function extractNext(p)
 {
-    if (p.pending.length == 0) { p.source.close(); p._res(); return; }
+    if (p._settled) { return; }
+    if (p.pending.length == 0)
+    {
+        p._settled = true;
+        try { p.source.close(); } catch (x) { }
+        p._res();
+        return;
+    }
     var next = p.pending.pop();
-    var dest = p.baseFolder + (process.platform == 'win32' ? '\\' : '/') + next;
-    if (process.platform == 'win32')
-    {
-        dest = dest.split('/').join('\\');
-    }
-    else
-    {
-        dest = dest.split('\\').join('/');
-    }
+    var dest = next.dest;
     console.info1('Extracting: ' + dest);
     try
     {
         checkFolderPath(dest);
-    }
-    catch(e)
-    {
-        p.source.close();
-        p._rej(e);
-        return;
-    }
-
-    p._stream = p.source.getStream(next);
-    p._output = require('fs').createWriteStream(dest, { flags: 'wb' });
-    p._output.name = next;
-    p._output.promise = p;
-    p._output.on('close', function ()
-    {
-        if (this.promise._stream.crc != this.promise.source.crc(this.name))
+        p._stream = p.source.getStream(next.name);
+        p._stream.on('error', function (e) { extractFail(p, e); });
+        p._output = require('fs').createWriteStream(dest, { flags: 'wb' });
+        p._output.name = next.name;
+        p._output.promise = p;
+        p._output.on('error', function (e) { extractFail(p, e); });
+        p._output.on('close', function ()
         {
-            this.promise._rej('CRC Check failed');
-            return;
-        }
-        extractNext(this.promise);
-    });
-    p._stream.pipe(p._output);
+            if (p._settled) { return; }
+            if (p._stream.crc != p.source.crc(this.name))
+            {
+                extractFail(p, 'CRC Check failed');
+                return;
+            }
+            extractNext(p);
+        });
+        p._stream.pipe(p._output);
+    }
+    catch (e)
+    {
+        extractFail(p, e);
+    }
 }
 
-function zippedObject(table)
+function zippedObject(table, fd, fileSize, owned)
 {
     this._ObjectID = 'zip-reader.zippedObject';
     this._table = table;
-    for (var jx in table)
-    {
-        this._FD = table[jx].fd;
-        break;
-    }
+    this._FD = fd;
+    this._fileSize = fileSize;
+    this._owned = owned;
+    this._closed = false;
     Object.defineProperty(this, 'files', {
         get: function ()
         {
@@ -110,10 +116,16 @@ function zippedObject(table)
     };
     this.getStream = function getStream(name)
     {
+        if (this._table == null) { throw ('closed'); }
         var info = this._table[name];
         if (!info) { throw ('not found'); }
 
         var ret;
+        var zo = this;
+        var fd = this._FD;
+        var fileSize = this._fileSize;
+        var failed = false;
+        var pos = 0;
 
         if (info.compression == 0)
         {
@@ -187,78 +199,103 @@ function zippedObject(table)
             ret = require('compressed-stream').createDecompressor({ WBITS: -15 });
         }
         ret._info = info;
-        ret._readSink = function _readSink(err, bytesRead, buffer)
+
+        // Report a read/parse failure once, as an 'error' event on the stream
+        function fail(e)
         {
-            console.info2('read ' + bytesRead + ' bytes [ERR: ' + err + ']', _readSink.self._bytesLeft);
-            _readSink.self._bytesLeft -= bytesRead;
-            _readSink.self.write(buffer.slice(0, bytesRead), function ()
+            if (failed) { return; }
+            failed = true;
+            ret.emit('error', e);
+        }
+        function requestData()
+        {
+            require('fs').read(fd, { buffer: ret._buffer, length: ret._bytesLeft > 4096 ? 4096 : ret._bytesLeft, position: pos }, readSink);
+        }
+        function readSink(err, bytesRead, buffer)
+        {
+            if (failed || zo._closed) { return; }
+            try
             {
-                // Done Writing, so read the next block
-                if(this._bytesLeft == 0)
+                console.info2('read ' + bytesRead + ' bytes [ERR: ' + err + ']', ret._bytesLeft);
+                if (err) { fail('Read Error: ' + err); return; }
+                if (!bytesRead || bytesRead > ret._bytesLeft) { fail('Read Error: unexpected end of data'); return; }
+                ret._bytesLeft -= bytesRead;
+                pos += bytesRead;
+                ret.write(buffer.slice(0, bytesRead), function ()
                 {
-                    console.info1('DONE Reading This record');
-                    // No More Data
-                    this.end();
-                }
-                else
-                {
-                    // More Data To Read
-                    console.info2('Requesting More Data: ' + this._bytesLeft, this._ObjectID);
-                    require('fs').read(this._info.fd, { buffer: this._buffer, length: this._bytesLeft > 4096 ? 4096 : this._bytesLeft },
-                        this._readSink);
-                }
-            });
-        };
-        ret._readSink.self = ret;
-        ret._localHeaderSink = function _localHeaderSink(err, bytesRead, buffer)
+                    if (failed || zo._closed) { return; }
+                    try
+                    {
+                        // Done Writing, so read the next block
+                        if (ret._bytesLeft == 0)
+                        {
+                            console.info1('DONE Reading This record');
+                            ret.end();
+                        }
+                        else
+                        {
+                            console.info2('Requesting More Data: ' + ret._bytesLeft, ret._ObjectID);
+                            requestData();
+                        }
+                    }
+                    catch (e) { fail(e); }
+                });
+            }
+            catch (e) { fail(e); }
+        }
+        function localHeaderSink(err, bytesRead, buffer)
         {
-            console.info1(buffer.readUInt32LE(0) == LFR);
-            console.info1('General Purpose Flag: ' + buffer.readUInt16LE(6));
-            console.info1('Compression Method: ' + buffer.readUInt16LE(8));
-            console.info1('FileName Length: ' + buffer.readUInt16LE(26));
-            console.info1('Extra Length: ' + buffer.readUInt16LE(28));
-            _localHeaderSink.self._info.uncompressedCRC = buffer.readUInt32LE(14);
-
-            console.info1('Requesting to read: ' + (_localHeaderSink.self._bytesLeft > 4096 ? 4096 : _localHeaderSink.self._bytesLeft) + ' bytes');
-
-            require('fs').read(_localHeaderSink.self._info.fd,
-                {
-                    buffer: _localHeaderSink.self._buffer,
-                    length: _localHeaderSink.self._bytesLeft > 4096 ? 4096 : _localHeaderSink.self._bytesLeft,
-                    position: _localHeaderSink.self._info.offset + 30 + buffer.readUInt16LE(26) + buffer.readUInt16LE(28)
-                }, _localHeaderSink.self._readSink);
-        };
-        ret._localHeaderSink.self = ret;
+            if (failed || zo._closed) { return; }
+            try
+            {
+                if (err) { fail('Read Error: ' + err); return; }
+                var h = zv.checkLocalHeader(buffer, bytesRead, info, fileSize);
+                if (h.error) { fail(h.error); return; }
+                console.info1('General Purpose Flag: ' + buffer.readUInt16LE(6));
+                console.info1('Compression Method: ' + buffer.readUInt16LE(8));
+                console.info1('FileName Length: ' + buffer.readUInt16LE(26));
+                console.info1('Extra Length: ' + buffer.readUInt16LE(28));
+                info.uncompressedCRC = h.crc;
+                pos = h.dataOffset;
+                if (ret._bytesLeft == 0) { ret.end(); return; }
+                console.info1('Requesting to read: ' + (ret._bytesLeft > 4096 ? 4096 : ret._bytesLeft) + ' bytes');
+                requestData();
+            }
+            catch (e) { fail(e); }
+        }
         ret.once('drain', function ()
         {
-            this._bytesLeft = this._info.compressedSize;
-            this._buffer = Buffer.alloc(4096);
-            console.info1('Local Header @ ' + this._info.offset);
-            console.info1(' -> Compressed Size = ' + this._bytesLeft);
-            require('fs').read(this._info.fd, { buffer: Buffer.alloc(30), position: this._info.offset }, this._localHeaderSink);
+            if (failed || zo._closed) { return; }
+            try
+            {
+                this._bytesLeft = this._info.compressedSize;
+                this._buffer = Buffer.alloc(4096);
+                console.info1('Local Header @ ' + this._info.offset);
+                console.info1(' -> Compressed Size = ' + this._bytesLeft);
+                require('fs').read(fd, { buffer: Buffer.alloc(30), position: this._info.offset }, localHeaderSink);
+            }
+            catch (e) { fail(e); }
         });
         return (ret);
     };
     this.extractAll = function extractAll(destFolder)
     {
-        if (process.platform == 'win32')
-        {
-            if (!destFolder.includes(':\\')) { destFolder = process.cwd() + destFolder; }
-        }
-        else
-        {
-            if (!destFolder.startsWith('/')) { destFolder = process.cwd() + destFolder; }
-        }
+        var win = (process.platform == 'win32');
+        destFolder = zv.resolveBase(destFolder, process.cwd(), win);
 
-        var i;
+        var i, j;
         var ret = new promise(function (res, rej) { this._res = res; this._rej = rej; });
-        if (destFolder.endsWith(process.platform == 'win32' ? '\\' : '/')) { destFolder = destFolder.substring(0, destFolder.length - 1); }
         ret.source = this;
         ret.baseFolder = destFolder;
         ret.pending = [];
-        for (i in this.files)
+        ret._settled = false;
+        var files = this.files;
+        // Validate every name before creating anything, so a late bad entry cannot cause partial extraction
+        for (i in files)
         {
-            ret.pending.push(this.files[i]);
+            j = zv.joinPath(destFolder, files[i], win);
+            if (j.error) { extractFail(ret, j.error); return (ret); }
+            if (!j.dir) { ret.pending.push({ name: files[i], dest: j.path }); }
         }
 
         extractNext(ret);
@@ -276,6 +313,11 @@ function zippedObject(table)
         prom.results.push({ name: prom.files.pop() });
         prom.results.peek().stream = this.getStream(prom.results.peek().name);
         prom.results.peek().stream.ret = prom;
+        prom.results.peek().stream.on('error', function (e)
+        {
+            this.ret.z.close();
+            this.ret._rej(e);
+        });
         prom.results.peek().stream.on('data', function (c)
         {
             console.info2('DATA: ' + c.length);
@@ -304,45 +346,53 @@ function zippedObject(table)
         this._extractAllStreams2(ret);
         return (ret);
     };
-    this._readLocalHeaderSink = function _readLocalHeaderSink(err, bytesRead, buffer)
-    {
-        var info = _readLocalHeaderSink.info;
-
-        console.info1('Local File Record -> ');
-        var filenameLength = buffer.readUInt32LE(26);
-        console.info1('   General Purpose Flag: ' + buffer.readUInt16LE(6));
-        console.info1('   CRC-32 of uncompressed data: ' + buffer.readUInt32LE(14));
-        console.info1('   Compression Method: ' + buffer.readUInt16LE(8));
-        console.info1('   Compressed Size: ' + buffer.readUInt32LE(18));
-        console.info1('   Uncompressed Size: ' + buffer.readUInt32LE(22));
-        console.info1('   Last Modification Time: ' + buffer.readUInt16LE(10));
-        console.info1('   Last Modification Date: ' + buffer.readUInt16LE(12));
-        console.info1('   Extra Field Length: ' + buffer.readUInt16LE(28));
-        require('fs').read(info.fd, { buffer: Buffer.alloc(filenameLength) }, function (e, b, f)
-        {
-            console.info1('   File Name: ' + f.toString());
-            require('fs').read(info.fd, { buffer: Buffer.alloc(10) }, function (e2, b2, f2)
-            {
-                console.info1('   Compressed Data Sample: ' + f2.toString('hex'));
-            });
-        });
-    };
-    this._readLocalHeaderSink.self = this;
+    // Diagnostic only: dumps a local file header to the debug log
     this.readLocalHeader = function readLocalHeader(name)
     {
         var info = this._table[name];
-        this._readLocalHeaderSink.info = info;
-        require('fs').read(info.fd, { buffer: Buffer.alloc(30), position: info.offset }, this._readLocalHeaderSink);
+        var fd = this._FD;
+        var fileSize = this._fileSize;
+        require('fs').read(fd, { buffer: Buffer.alloc(30), position: info.offset }, function (err, bytesRead, buffer)
+        {
+            if (err) { console.info1('Read Error: ' + err); return; }
+            var h = zv.checkLocalHeader(buffer, bytesRead, info, fileSize);
+            if (h.error) { console.info1(h.error); return; }
+            var filenameLength = buffer.readUInt16LE(26);
+            console.info1('Local File Record -> ');
+            console.info1('   General Purpose Flag: ' + buffer.readUInt16LE(6));
+            console.info1('   CRC-32 of uncompressed data: ' + buffer.readUInt32LE(14));
+            console.info1('   Compression Method: ' + buffer.readUInt16LE(8));
+            console.info1('   Compressed Size: ' + buffer.readUInt32LE(18));
+            console.info1('   Uncompressed Size: ' + buffer.readUInt32LE(22));
+            console.info1('   Last Modification Time: ' + buffer.readUInt16LE(10));
+            console.info1('   Last Modification Date: ' + buffer.readUInt16LE(12));
+            console.info1('   Extra Field Length: ' + buffer.readUInt16LE(28));
+            require('fs').read(fd, { buffer: Buffer.alloc(filenameLength), position: info.offset + 30 }, function (e, b, f)
+            {
+                if (e || !b) { return; }
+                console.info1('   File Name: ' + f.toString());
+                var sample = info.compressedSize > 10 ? 10 : info.compressedSize;
+                if (sample == 0) { return; }
+                require('fs').read(fd, { buffer: Buffer.alloc(sample), position: h.dataOffset }, function (e2, b2, f2)
+                {
+                    if (e2 || !b2) { return; }
+                    console.info1('   Compressed Data Sample: ' + f2.toString('hex'));
+                });
+            });
+        });
     };
 
+    // Idempotent. Only a descriptor this object owns is closed; buffer-backed descriptors never reach the OS.
     this.close = function close()
     {
-        if (this._FD != null)
-        {
-            require('fs').closeSync(this._FD);
-            this._FD = null;
-            this._table = null;
-        }
+        if (this._closed) { return; }
+        this._closed = true;
+        var fd = this._FD;
+        var owned = this._owned;
+        this._FD = null;
+        this._owned = false;
+        this._table = null;
+        if (owned) { require('fs').closeSync(fd); }
     }
     require('events').EventEmitter.call(this);
     this.on('~', function () { this.close(); });
@@ -351,94 +401,90 @@ function zippedObject(table)
 function read(path)
 {
     var ret = new promise(function (res, rej) { this._res = res; this._rej = rej; });
-    if (typeof (path) == 'string')
-    {
-        if (!require('fs').existsSync(path))
-        {
-            ret._rej('File not found');
-            return (ret);
-        }
+    var fd = null, owned = false, len = 0, done = false;
 
-        ret._len = require('fs').statSync(path).size;
-        ret._fd = require('fs').openSync(path, require('fs').constants.O_RDONLY);
+    // Single settle-once failure path; closes a descriptor we opened, exactly once
+    function fail(err)
+    {
+        if (done) { return; }
+        done = true;
+        if (owned)
+        {
+            owned = false;
+            try { require('fs').closeSync(fd); } catch (x) { }
+        }
+        ret._rej(err);
     }
-    else
+    // Descriptor ownership moves to the zippedObject, even when the table is empty
+    function succeed(table)
     {
-        ret._len = path.length;
-        ret._fd = { _ObjectID: 'fs.bufferDescriptor', buffer: path, position: 0 };
+        if (done) { return; }
+        var z;
+        try { z = new zippedObject(table, fd, len, owned); }
+        catch (e) { fail(e); return; }
+        done = true;
+        owned = false;
+        ret._res(z);
     }
-    ret._cdr = function _cdr(err, bytesRead, buffer)
+    function cdr(err, bytesRead, buffer, eocd)
     {
-        var table = {};
-        while (buffer.length > 0)
+        if (done) { return; }
+        try
         {
-            if (buffer.readUInt32LE() != CDR) { _cdr.self._rej('Parse Error'); return; }
-            var nameLength = buffer.readUInt16LE(28);
-            var efLength = buffer.readUInt16LE(30);
-            var comLength = buffer.readUInt16LE(32);
-            var name = buffer.slice(46, 46 + nameLength).toString();
-            var namebuf = buffer.slice(46, 46 + nameLength);
-            var efs = (buffer.readUInt16LE(8) & 2048) == 2048;
-
-            console.info1('Central Directory Record:');
-            console.info1('   Version: ' + buffer.readUInt16LE(4));
-            console.info1('   Minimum: ' + buffer.readUInt16LE(6));
-            console.info1('   General Purpose Flags: ' + buffer.readUInt16LE(8));
-            console.info1('   EFS: ' + efs);
-            console.info1('   Name: ' + name);
-            console.info1('   CRC-32 of Uncompressed data: ' + buffer.readUInt32LE(16));
-            console.info1('   Uncompressed Size: ' + buffer.readUInt32LE(24));
-            console.info1('   Compressed Size: ' + buffer.readUInt32LE(20));
-            console.info1('   File Last Modification Time: ' + buffer.readUInt16LE(12));
-            console.info1('   File Last Modification Date: ' + buffer.readUInt16LE(14));
-            console.info1('   Internal Attributes: ' + buffer.readUInt16LE(36));
-            console.info1('   External Attributes: ' + buffer.readUInt32LE(38));
-            console.info1('   Local Header at: ' + buffer.readUInt32LE(42));
-            
-            if (buffer.readUInt32LE(16) != 0)
-            {
-                table[name] =
-                    {
-                        name: name,
-                        compressedSize: buffer.readUInt32LE(20),
-                        uncompressedSize: buffer.readUInt32LE(24),
-                        offset: buffer.readUInt32LE(42),
-                        fd: _cdr.self._fd,
-                        compression: buffer.readUInt16LE(10),
-                        crc: buffer.readUInt32LE(16)
-                    };
-            }
-            buffer = buffer.slice(46 + nameLength + efLength + comLength);
+            if (err) { fail('Read Error: ' + err); return; }
+            if (bytesRead != eocd.size) { fail('Parse Error: short read of central directory'); return; }
+            var p = zv.parseCentral(buffer.slice(0, bytesRead), eocd.count, len);
+            if (p.error) { fail(p.error); return; }
+            var table = {}, i;
+            for (i = 0; i < p.entries.length; ++i) { table[p.entries[i].name] = p.entries[i]; }
+            succeed(table);
         }
-
-        _cdr.self._res(new zippedObject(table));
-    };
-    ret._eocdr = function _eocdr(err, bytesRead, buffer)
+        catch (e) { fail(e); }
+    }
+    function eocdr(err, bytesRead, buffer)
     {
-        var record;
-        var i;
-
-        for (i = 20; i < buffer.length; ++i)
+        if (done) { return; }
+        try
         {
-            if ((record = buffer.slice(buffer.length - i)).readUInt32LE() == EOCDR)
+            if (err) { fail('Read Error: ' + err); return; }
+            var tailLength = len < zv.MAX_TAIL ? len : zv.MAX_TAIL;
+            if (bytesRead != tailLength) { fail('Parse Error: short read'); return; }
+            var eocd = zv.parseEocd(buffer.slice(0, bytesRead), len);
+            if (eocd.error) { fail(eocd.error); return; }
+            if (eocd.size == 0)
             {
-                console.info1('Found Start of ECD Record ' + i + ' bytes from end of file');
-                console.info1('-------------------------');
-                console.info1('  Disk #: ' + record.readUInt16LE(4));
-                console.info1('  Number of Central Directory Records on this disc: ' + record.readUInt16LE(8));
-                console.info1('  Total number of Central Directory Records: ' + record.readUInt16LE(10));
-                console.info1('  Size of Central Directory: ' + record.readUInt32LE(12) + ' bytes');
-                console.info1('  Central Directory Records should be at offset: ' + record.readUInt32LE(16));
-
-                require('fs').read(_eocdr.self._fd, { buffer: Buffer.alloc(record.readUInt32LE(12)), position: record.readUInt32LE(16) }, _eocdr.self._cdr);
-                break;
+                cdr(null, 0, Buffer.alloc(0), eocd);
+                return;
             }
+            // eocd.size is bounded by the file size here
+            require('fs').read(fd, { buffer: Buffer.alloc(eocd.size), position: eocd.offset }, function (e, b, f) { cdr(e, b, f, eocd); });
         }
+        catch (e) { fail(e); }
+    }
 
-    };
-    ret._cdr.self = ret;
-    ret._eocdr.self = ret;
-    require('fs').read(ret._fd, { buffer: Buffer.alloc(100), position: ret._len - 100 }, ret._eocdr);
+    try
+    {
+        if (typeof (path) == 'string')
+        {
+            if (!require('fs').existsSync(path))
+            {
+                fail('File not found');
+                return (ret);
+            }
+            len = require('fs').statSync(path).size;
+            fd = require('fs').openSync(path, require('fs').constants.O_RDONLY);
+            owned = true;
+        }
+        else
+        {
+            len = path.length;
+            fd = { _ObjectID: 'fs.bufferDescriptor', buffer: path, position: 0 };
+        }
+        if (len < 22) { fail('Parse Error: file too small'); return (ret); }
+        var tail = len < zv.MAX_TAIL ? len : zv.MAX_TAIL;
+        require('fs').read(fd, { buffer: Buffer.alloc(tail), position: len - tail }, eocdr);
+    }
+    catch (e) { fail(e); }
     return(ret);
 }
 
@@ -447,8 +493,9 @@ function isZip(path)
     if (require('fs').statSync(path).size < 30) { return (false); }
     var fd = require('fs').openSync(path, 'rb');
     var jsFile = Buffer.alloc(4);
-    var bytesRead = require('fs').readSync(fd, jsFile, { position: 0 });
-    require('fs').closeSync(fd);
+    var bytesRead;
+    try { bytesRead = require('fs').readSync(fd, jsFile, { position: 0 }); }
+    finally { require('fs').closeSync(fd); }
 
     if (bytesRead == 4 && jsFile[0] == 0x50 && jsFile[1] == 0x4B && jsFile[2] == 0x03 && jsFile[3] == 0x04)
     {
