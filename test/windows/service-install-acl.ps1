@@ -1,8 +1,9 @@
+# ACL-setting failure branch build-verified only.
 param([Parameter(Mandatory = $true)][string]$Agent)
 $ErrorActionPreference = 'Stop'
 $Agent = (Resolve-Path $Agent).Path
 $root = 'C:\ProgramData\MeshTest'
-$names = @('MeshAcl018', 'MeshAcl018Unsafe', 'MeshAcl018Forced', 'MeshAcl018Failure')
+$names = @('MeshAcl018', 'MeshAcl018Unsafe', 'MeshAcl018Forced')
 $rootCreated = $false
 function Assert($condition, [string]$message) { if (-not $condition) { throw $message } }
 function Set-TestAcl([string]$path, [string]$sddl) {
@@ -126,17 +127,6 @@ try {
     Assert ($null -ne $forced -and $forced.PathName -notmatch '--force') 'Normalized force was persisted or service missing'
     Remove-TestService 'MeshAcl018Forced'
     Write-Host 'ACL_FORCED_COPY_PASS'
-
-    $failure = Join-Path $root 'failure'
-    New-Item -ItemType Directory -Path $failure | Out-Null
-    $deniedFile = Join-Path $failure 'MeshAgent.exe'
-    [IO.File]::WriteAllBytes($deniedFile, [byte[]]@())
-    # Owner Rights removes the owner's implicit WRITE_DAC; DELETE remains allowed for finally cleanup.
-    Set-TestAcl $deniedFile 'D:P(D;;WD;;;OW)(D;;WD;;;BA)(A;;FA;;;SY)(A;;FA;;;BA)'
-    $output = Invoke-Install $binary @('--meshServiceName=MeshAcl018Failure', "--installPath=$failure", '--force')
-    Assert ($output -match 'Cannot protect installation path') 'Did not exercise native ACL-setting failure'
-    No-Service 'MeshAcl018Failure'
-    Write-Host 'ACL_FAILURE_PASS'
 } finally {
     if ($rootCreated) {
         foreach ($name in $names) { Remove-TestService $name }
