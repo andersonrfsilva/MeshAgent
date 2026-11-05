@@ -43,3 +43,30 @@ function createResults()
 
 module.exports = createResults;
 module.exports.createResults = createResults;
+
+// Finds '--json <path>' or '--json=<path>' in an argv array.
+// Returns {path, error}: path is null when the option is absent or invalid; error is a message for an invalid use.
+function parseJsonPath(argv)
+{
+    var i, a, v;
+    for (i = 0; i < argv.length; ++i)
+    {
+        a = String(argv[i]);
+        if (a === '--json')
+        {
+            v = (i + 1 < argv.length) ? String(argv[i + 1]) : '';
+            if (v === '' || v.indexOf('--') === 0) { return ({ path: null, error: '--json requires a file path' }); }
+            return ({ path: v, error: null });
+        }
+        if (a.indexOf('--json=') === 0)
+        {
+            v = a.substring(7);
+            if (v.length > 1 && v.charAt(0) === '"') { v = v.substring(1, v.length - 1); }
+            if (v === '') { return ({ path: null, error: '--json requires a file path' }); }
+            return ({ path: v, error: null });
+        }
+    }
+    return ({ path: null, error: null });
+}
+
+module.exports.parseJsonPath = parseJsonPath;

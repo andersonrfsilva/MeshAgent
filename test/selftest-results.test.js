@@ -88,3 +88,16 @@ test('exit code is exactly 0 or 1', function ()
     assert.equal(r.summary().exitCode, 1);
     assert.equal(r.summary().failures, 5);
 });
+
+test('parseJsonPath', function ()
+{
+    const p = createResults.parseJsonPath;
+    assert.deepEqual(p(['MeshAgent', 'x.js']), { path: null, error: null });
+    assert.deepEqual(p(['a', '--json', '/tmp/r.json', '--Digest']), { path: '/tmp/r.json', error: null });
+    assert.deepEqual(p(['--json=/tmp/r.json']), { path: '/tmp/r.json', error: null });
+    assert.deepEqual(p(['--json="/tmp/r r.json"']), { path: '/tmp/r r.json', error: null });
+    assert.equal(p(['--json']).error, '--json requires a file path');
+    assert.equal(p(['--json', '']).path, null);
+    assert.equal(p(['--json', '--Digest']).error, '--json requires a file path');
+    assert.equal(p(['--json=']).error, '--json requires a file path');
+});
