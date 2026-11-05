@@ -127,11 +127,12 @@ int __fastcall wincrypto_getregistryA(char* name, char** value)
 
 int  __fastcall wincrypto_isopen(wincrypto_object j)
 {
-	return (((wincrypto_data*)j)->hProv != NULL && ((wincrypto_data*)j)->hCertStore != NULL && ((wincrypto_data*)j)->certCtx != NULL);
+	return (j != NULL && ((wincrypto_data*)j)->hProv != NULL && ((wincrypto_data*)j)->hCertStore != NULL && ((wincrypto_data*)j)->certCtx != NULL);
 }
 
 void __fastcall wincrypto_close(wincrypto_object j)
 {
+	if (j == NULL) { return; }
 	if(((wincrypto_data*)j)->certCtx != NULL) { CertFreeCertificateContext(((wincrypto_data*)j)->certCtx); }
 	if(((wincrypto_data*)j)->hProv != NULL) { NCryptFreeObject(((wincrypto_data*)j)->hProv); }
 	if(((wincrypto_data*)j)->hCertStore != NULL) { CertCloseStore(((wincrypto_data*)j)->hCertStore, 0); }
@@ -148,6 +149,7 @@ wincrypto_object __fastcall wincrypto_open(int newcert, char *rootSubject)
 	DWORD hKeyNodeSpec = 0;
 	BOOL hFreeKeyNode = FALSE;
 	BOOL status = FALSE;
+	PCCERT_CONTEXT addedContext = NULL;
 	PBYTE subjectEncoded = NULL;
 	DWORD subjectEncodedSize = 0;
 	CRYPT_KEY_PROV_INFO kpi;
@@ -177,6 +179,7 @@ wincrypto_object __fastcall wincrypto_open(int newcert, char *rootSubject)
 	if (rootSubject == NULL || strnlen_s(rootSubject, 255) > 64) { return(NULL); } // X509 distinguished name must be specifified and limited to 64 characters.
 
 	akeyLen = sprintf_s(akeycontainer, sizeof(akeycontainer), "%s_privatekey", rootSubject);
+	// The 64-character truncation is load-bearing for existing persisted key containers.
 	if (mbstowcs_s(&wkeyLen, (wchar_t*)wkeycontainer, sizeof(wkeycontainer) / 2, (char*)akeycontainer, 64) != 0) { return(NULL); } // Error creating privatekey container name
 	ZeroMemory(&exts, sizeof(exts));
 
@@ -227,6 +230,8 @@ wincrypto_object __fastcall wincrypto_open(int newcert, char *rootSubject)
 			ILIBLOGMESSAGEX("hKeyNodeSpec != CERT_NCRYPT_KEY_SPEC");
 		} 
 		if (hFreeKeyNode && hKeyNode != NULL) { if (hKeyNodeSpec == CERT_NCRYPT_KEY_SPEC) NCryptFreeObject(hKeyNode); else CryptReleaseContext(hKeyNode, 0); }
+		hKeyNode = NULL;
+		hFreeKeyNode = FALSE;
 	}
 
 	// Check if have a certificate already, or need to create a new one
@@ -234,12 +239,12 @@ wincrypto_object __fastcall wincrypto_open(int newcert, char *rootSubject)
 	if (ret->certCtx) 
 	{
 		status = CertDeleteCertificateFromStore(ret->certCtx); 
+		ret->certCtx = NULL;
 		if (!status)
 		{
 			ILIBLOGMESSAGEX("CertDeleteCertificateFromStore() Failed");
 			goto error;
 		}
-		ret->certCtx = NULL;
 	}
 
 	// Generate node RSA key-pair
@@ -248,6 +253,8 @@ wincrypto_object __fastcall wincrypto_open(int newcert, char *rootSubject)
 		ILIBLOGMESSAGEX("NCryptCreatePersistedKey(%s) failed", ILibWideToUTF8(providerName, -1));
 		goto error;
 	}
+	hFreeKeyNode = TRUE;
+	hKeyNodeSpec = CERT_NCRYPT_KEY_SPEC;
 	if (FAILED(status = NCryptSetProperty(hKeyNode, NCRYPT_LENGTH_PROPERTY, (PBYTE)&KeyLength, 4, NCRYPT_PERSIST_FLAG | NCRYPT_SILENT_FLAG))) 
 	{
 		KeyLength = 2048; // If 3072 is not supported, go down to 2048.
@@ -280,9 +287,9 @@ wincrypto_object __fastcall wincrypto_open(int newcert, char *rootSubject)
 	keyusage2.pbData = &ByteData;
 
 	// Encode key usage
-	if (!CryptEncodeObject(X509_ASN_ENCODING, X509_KEY_USAGE, (LPVOID)&keyusage2, NULL, &pkSize)) goto end;
+	if (!CryptEncodeObject(X509_ASN_ENCODING, X509_KEY_USAGE, (LPVOID)&keyusage2, NULL, &pkSize)) goto error;
 	if ((pbPolicyInfo2 = (BYTE*)malloc(pkSize)) == NULL) ILIBCRITICALEXIT(254);
-	if (!CryptEncodeObject(X509_ASN_ENCODING, X509_KEY_USAGE, (LPVOID)&keyusage2, pbPolicyInfo2, &pkSize)) goto end;
+	if (!CryptEncodeObject(X509_ASN_ENCODING, X509_KEY_USAGE, (LPVOID)&keyusage2, pbPolicyInfo2, &pkSize)) goto error;
 	certExtension[0].pszObjId = szOID_KEY_USAGE;
 	certExtension[0].fCritical = FALSE;
 	certExtension[0].Value.cbData = pkSize;
@@ -298,9 +305,9 @@ wincrypto_object __fastcall wincrypto_open(int newcert, char *rootSubject)
     BasicConstraints.dwPathLenConstraint = 0;
 
 	// Get Basic Constraints blob size*/
-	if (!CryptEncodeObject(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, (LPVOID)&BasicConstraints, NULL, &pkSize)) goto end;
+	if (!CryptEncodeObject(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, (LPVOID)&BasicConstraints, NULL, &pkSize)) goto error;
 	if ((pbBasicConstraints = (BYTE*)malloc(pkSize)) == NULL) ILIBCRITICALEXIT(254);
-	if (!CryptEncodeObject(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, (LPVOID)&BasicConstraints, pbBasicConstraints, &pkSize)) goto end;
+	if (!CryptEncodeObject(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, (LPVOID)&BasicConstraints, pbBasicConstraints, &pkSize)) goto error;
 
 	// Set Basic Constraints extension
 	certExtension[1].pszObjId = szOID_BASIC_CONSTRAINTS2;
@@ -328,12 +335,15 @@ wincrypto_object __fastcall wincrypto_open(int newcert, char *rootSubject)
 	}
 
 	// Note this is a different context to certCtx, this ctx is the in-store ctx
-	status = CertAddCertificateContextToStore(ret->hCertStore, ret->certCtx, CERT_STORE_ADD_REPLACE_EXISTING, &ret->certCtx);
-	if (!status || ret->certCtx == NULL)
+	status = CertAddCertificateContextToStore(ret->hCertStore, ret->certCtx, CERT_STORE_ADD_REPLACE_EXISTING, &addedContext);
+	if (!status || addedContext == NULL)
 	{
 		ILIBLOGMESSAGEX("CertAddCertificateContextToStore() failed");
 		goto error;
 	}
+	CertFreeCertificateContext(ret->certCtx);
+	ret->certCtx = addedContext;
+	addedContext = NULL;
 
 	// Get the selected provider name and save it in the registry
 	if (providerName != NULL) wincrypto_setregistry(L"KeyStore", providerName);
@@ -341,11 +351,14 @@ wincrypto_object __fastcall wincrypto_open(int newcert, char *rootSubject)
 
 error:
 	// Clean up
-	if (hKeyNode != NULL) NCryptFreeObject(hKeyNode);
 	wincrypto_close(ret);
-	return(NULL);
+	ret = NULL;
 
 end:
+	if (hFreeKeyNode && hKeyNode != NULL) { if (hKeyNodeSpec == CERT_NCRYPT_KEY_SPEC) NCryptFreeObject(hKeyNode); else CryptReleaseContext(hKeyNode, 0); }
+	if (addedContext != NULL) CertFreeCertificateContext(addedContext);
+	if (pbPolicyInfo2 != NULL) free(pbPolicyInfo2);
+	if (pbBasicConstraints != NULL) free(pbBasicConstraints);
 	if (subjectEncoded != NULL) free(subjectEncoded);
 	return(ret);
 }
@@ -404,6 +417,8 @@ int __fastcall wincrypto_sign(wincrypto_object j, char* data, int len, char** si
 	DWORD hKeyNodeSpec = 0;
 	BOOL hFreeKeyNode = FALSE;
 
+	if (signature == NULL) { return(0); }
+	*signature = NULL;
 	// Check that we have open context
 	if (!wincrypto_isopen(j)) { return(0); }
 
@@ -448,6 +463,7 @@ int __fastcall wincrypto_sign(wincrypto_object j, char* data, int len, char** si
 
 	// Open a message to encode.
 	hMsg = CryptMsgOpenToEncode(MY_ENCODING_TYPE, 0, CMSG_SIGNED, &SignedMsgEncodeInfo, NULL, NULL);
+	if (hMsg == NULL) goto end;
 
 	// Update the message with the data.
 	if (!CryptMsgUpdate(hMsg, (BYTE*)data, len, TRUE)) goto end;
@@ -491,8 +507,10 @@ int __fastcall wincrypto_decrypt(wincrypto_object j, char* encdata, int encdatal
     CMSG_STREAM_INFO StreamInfo;
 	struct wincrypto_stream StreamArg;
 
+	if (data == NULL) { return(0); }
+	*data = NULL;
 	// Check that we have open context
-	if (!wincrypto_isopen(j)) { return(0); }
+	if (!wincrypto_isopen(j) || encdata == NULL || encdatalen <= 0) { return(0); }
 
 	// Perform setup
 	if ((StreamArg.buf = (char*)malloc(encdatalen)) == NULL) ILIBCRITICALEXIT(254);
@@ -517,6 +535,7 @@ int __fastcall wincrypto_decrypt(wincrypto_object j, char* encdata, int encdatal
 end:
 	// Clean up
 	if (hMsg) CryptMsgClose(hMsg);
+	if (flagHandle && decryptPara.hCryptProv != NULL) { if (decryptPara.dwKeySpec == CERT_NCRYPT_KEY_SPEC) NCryptFreeObject(decryptPara.hCryptProv); else CryptReleaseContext(decryptPara.hCryptProv, 0); }
 	if (StreamArg.buf != NULL) { free(StreamArg.buf); }
 	return datalen;
 }
@@ -524,7 +543,9 @@ end:
 // Get the X509 certificate including the public key (Direct reference, no need to free this).
 int  __fastcall wincrypto_getcert(char** data, wincrypto_object j)
 {
-	if (((wincrypto_data*)j)->certCtx == NULL) { *data = NULL; return(0); }
+	if (data == NULL) { return(0); }
+	*data = NULL;
+	if (!wincrypto_isopen(j)) { return(0); }
 	*data = (char*)((wincrypto_data*)j)->certCtx->pbCertEncoded;
 	return((int)((wincrypto_data*)j)->certCtx->cbCertEncoded);
 }
@@ -539,8 +560,6 @@ int  __fastcall wincrypto_mkCert(wincrypto_object j, char* rootSubject, wchar_t*
 	DWORD KeyLength = 3072;
 	DWORD KeyPolicy = NCRYPT_ALLOW_EXPORT_FLAG;
 	int len = 0;
-	HCRYPTKEY hKey = NULL;
-	PCCERT_CONTEXT certCtx = NULL;
 	HCRYPTPROV hProv = NULL;
     CRYPT_KEY_PROV_INFO keyProviderInfo;
 
@@ -575,13 +594,13 @@ int  __fastcall wincrypto_mkCert(wincrypto_object j, char* rootSubject, wchar_t*
 
 	HCERTSTORE hCertStore = NULL;
     PCCERT_CONTEXT certContext = NULL;
-	CRYPT_DATA_BLOB pfxBlob;
+	CRYPT_DATA_BLOB pfxBlob = { 0 };
     DWORD pfxExportFlags = EXPORT_PRIVATE_KEYS; // | REPORT_NO_PRIVATE_KEY | REPORT_NOT_ABLE_TO_EXPORT_PRIVATE_KEY;
 
 	// Check that we have open context
-	if (!wincrypto_isopen(j)) { return(0); }
-
+	if (data == NULL) { return(0); }
 	*data = NULL;
+	if (!wincrypto_isopen(j) || rootSubject == NULL || subject == NULL || password == NULL) { return(0); }
 	ZeroMemory(&kpi, sizeof(kpi));
 	ZeroMemory(&certExtension, sizeof(certExtension));
 
@@ -723,17 +742,19 @@ int  __fastcall wincrypto_mkCert(wincrypto_object j, char* rootSubject, wchar_t*
     if (!PFXExportCertStore(hCertStore, &pfxBlob, password, pfxExportFlags)) goto end;
 	*data = (char*)pfxBlob.pbData;
 	len = pfxBlob.cbData;
+	pfxBlob.pbData = NULL;
 
 end:
 	// Clean up everything
-	if (hKey != NULL) NCryptFreeObject(hKey);
+	if (hNewKey != NULL) NCryptFreeObject(hNewKey);
+	if (certData != NULL) free(certData);
+	if (certContext != NULL) CertFreeCertificateContext(certContext);
+	if (pfxBlob.pbData != NULL) free(pfxBlob.pbData);
 	if (hProv != NULL) NCryptFreeObject(hProv);
 	if (hFreeKeyNode && hKeyNode != NULL) { if (hKeyNodeSpec == CERT_NCRYPT_KEY_SPEC) NCryptFreeObject(hKeyNode); else CryptReleaseContext(hKeyNode, 0); }
 	if (pkInfo != NULL) free(pkInfo);
-	if (hKey != NULL) CryptDestroyKey(hKey);
 	if (subject1Encoded != NULL) free(subject1Encoded);
 	if (subject2Encoded != NULL) free(subject2Encoded);
-	if (certCtx != NULL) CertFreeCertificateContext(certCtx);
 	if (hCertStore != NULL) CertCloseStore(hCertStore, 0);
 	if (pbPolicyInfo != NULL) free(pbPolicyInfo);
 	if (pbPolicyInfo2 != NULL) free(pbPolicyInfo2);
