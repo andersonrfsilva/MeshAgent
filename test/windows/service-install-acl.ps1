@@ -3,7 +3,6 @@ $ErrorActionPreference = 'Stop'
 $Agent = (Resolve-Path $Agent).Path
 $root = 'C:\ProgramData\MeshTest'
 $names = @('MeshAcl018', 'MeshAcl018Unsafe', 'MeshAcl018Forced', 'MeshAcl018Failure')
-$lock = $null
 $rootCreated = $false
 function Assert($condition, [string]$message) { if (-not $condition) { throw $message } }
 function Set-TestAcl([string]$path, [string]$sddl) {
@@ -130,16 +129,15 @@ try {
 
     $failure = Join-Path $root 'failure'
     New-Item -ItemType Directory -Path $failure | Out-Null
-    $lockedFile = Join-Path $failure 'MeshAgent.exe'
-    [IO.File]::WriteAllBytes($lockedFile, [byte[]]@())
-    $lock = [IO.File]::Open($lockedFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $deniedFile = Join-Path $failure 'MeshAgent.exe'
+    [IO.File]::WriteAllBytes($deniedFile, [byte[]]@())
+    # Owner Rights removes the owner's implicit WRITE_DAC; DELETE remains allowed for finally cleanup.
+    Set-TestAcl $deniedFile 'D:P(D;;WD;;;OW)(D;;WD;;;BA)(A;;FA;;;SY)(A;;FA;;;BA)'
     $output = Invoke-Install $binary @('--meshServiceName=MeshAcl018Failure', "--installPath=$failure", '--force')
     Assert ($output -match 'Cannot protect installation path') 'Did not exercise native ACL-setting failure'
     No-Service 'MeshAcl018Failure'
-    $lock.Dispose(); $lock = $null
     Write-Host 'ACL_FAILURE_PASS'
 } finally {
-    if ($null -ne $lock) { $lock.Dispose() }
     if ($rootCreated) {
         foreach ($name in $names) { Remove-TestService $name }
         if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }

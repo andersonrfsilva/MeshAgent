@@ -722,7 +722,7 @@ function serviceManager()
                 catch (ancestorError)
                 {
                     if (!force) { throw ancestorError; }
-                    console.log('SECURITY WARNING: --force permits unsafe installation ancestor: ' + current);
+                    process.stdout.write('\nSECURITY WARNING: --force permits unsafe installation ancestor: ' + current + '\n');
                     safe = false;
                 }
                 current += (current.length > 3 ? '\\' : '') + parts[n];
@@ -2448,7 +2448,7 @@ function serviceManager()
                 if (!safeInPlace)
                 {
                     if (!options.force) { throw ('Unsafe in-place installation; --force is required'); }
-                    console.log('SECURITY WARNING: forced in-place installation permits untrusted replacement of privileged service files.');
+                    process.stdout.write('\nSECURITY WARNING: forced in-place installation permits untrusted replacement of privileged service files.\n');
                 }
                 options.installPath = installDirectory + '\\';
             }
