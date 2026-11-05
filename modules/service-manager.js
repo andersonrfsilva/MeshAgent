@@ -675,7 +675,7 @@ function serviceManager()
                 return value == 'S-1-5-18' || value == 'S-1-5-32-544' ||
                     value == 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464';
             }
-            finally { this.proxy2.LocalFree(text.Deref()); }
+            finally { if (this.proxy2.LocalFree(text.Deref()).Val != 0) { throw ('Cannot free installation SID'); } }
         };
         this.installAclSafe = function (path, ancestor)
         {
@@ -707,18 +707,27 @@ function serviceManager()
                 }
                 return true;
             }
-            finally { this.proxy2.LocalFree(descriptor.Deref()); }
+            finally { if (this.proxy2.LocalFree(descriptor.Deref()).Val != 0) { throw ('Cannot free installation descriptor'); } }
         };
-        this.installAclCheckParents = function (path)
+        this.installAclCheckParents = function (path, force)
         {
-            var parts = path.split('\\'), current = parts[0] + '\\';
+            var parts = path.split('\\'), current = parts[0] + '\\', safe = true;
             for (var n = 1; n < parts.length; ++n)
             {
                 this.installAclAttributes(current);
-                if (!this.installAclSafe(current, true)) { throw ('Unsafe installation ancestor: ' + current); }
+                try
+                {
+                    if (!this.installAclSafe(current, true)) { throw ('Unsafe installation ancestor: ' + current); }
+                }
+                catch (ancestorError)
+                {
+                    if (!force) { throw ancestorError; }
+                    safe = false;
+                }
                 current += (current.length > 3 ? '\\' : '') + parts[n];
                 if (!require('fs').existsSync(current)) { break; }
             }
+            return safe;
         };
         this.installAclProtect = function (path, directory)
         {
@@ -743,7 +752,7 @@ function serviceManager()
                 if (result != 0) { throw ('Cannot protect installation path: ' + path + ' (' + result + ')'); }
                 if (!this.installAclSafe(path, false)) { throw ('Unsafe installation owner: ' + path); }
             }
-            finally { this.proxy2.LocalFree(descriptor.Deref()); }
+            finally { if (this.proxy2.LocalFree(descriptor.Deref()).Val != 0) { throw ('Cannot free installation descriptor'); } }
         };
 
         this.isAdmin = function isAdmin() {
@@ -2428,11 +2437,11 @@ function serviceManager()
                 installDirectory = options.servicePath.substring(0, options.servicePath.lastIndexOf('\\'));
                 this.installAclAttributes(options.servicePath);
                 this.installAclAttributes(installDirectory);
+                var safeParents = this.installAclCheckParents(installDirectory, options.force);
                 var safeInPlace = false;
                 try
                 {
-                    this.installAclCheckParents(installDirectory);
-                    safeInPlace = this.installAclSafe(installDirectory, false) && this.installAclSafe(options.servicePath, false);
+                    safeInPlace = safeParents && this.installAclSafe(installDirectory, false) && this.installAclSafe(options.servicePath, false);
                 }
                 catch (aclError) { if (!options.force) { throw aclError; } }
                 if (!safeInPlace)
