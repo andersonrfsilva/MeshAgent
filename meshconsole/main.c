@@ -23,6 +23,7 @@ limitations under the License.
 #endif
 
 #include "meshcore/agentcore.h"
+#include <limits.h>
 
 #if defined(WIN32) && !defined(_WIN32_WCE) && !defined(_MINCORE)
 #define _CRTDBG_MAP_ALLOC
@@ -92,6 +93,13 @@ int wmain(int argc, char **wargv)
 int main(int argc, char **argv)
 #endif
 {
+#ifdef WIN32
+	if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32))
+	{
+		fprintf(stderr, "Unable to restrict DLL search: %lu\n", GetLastError());
+		return 1;
+	}
+#endif
 #ifdef _OPENBSD
 	realpath(argv[0], __agentExecPath);
 #endif
@@ -148,9 +156,30 @@ char* crashMemory = ILib_POSIX_InstallCrashHandler(argv[0]);
 		integratedJavaScriptLen = (int)strlen(argv[2]);
 		integratedJavaScript = ILibString_Copy(argv[2], (size_t)integratedJavaScriptLen);
 	} 
-	if (argc > 2 && strcmp(argv[1], "-b64exec") == 0)
+	if (argc > 1 && strcmp(argv[1], "-b64exec") == 0)
 	{
-		integratedJavaScriptLen = ILibBase64Decode((unsigned char *)argv[2], (const int)strlen(argv[2]), (unsigned char**)&integratedJavaScript);
+		size_t inputLen = argc > 2 ? strlen(argv[2]) : 0;
+		unsigned char *decodedScript = NULL;
+		int decodedLen = 0;
+		if (inputLen > 0 && inputLen <= (size_t)(INT_MAX / 3))
+		{
+			decodedLen = ILibBase64Decode((unsigned char *)argv[2], (int)inputLen, &decodedScript);
+		}
+		if (decodedLen <= 0)
+		{
+			free(decodedScript);
+			free(integratedJavaScript);
+			fprintf(stderr, "Invalid or empty base64 execution input\n");
+#ifdef WIN32
+			wmain_free(argv);
+#elif defined(_POSIX) && !defined(_NOILIBSTACKDEBUG)
+			if (crashMemory != NULL) { free(crashMemory); }
+#endif
+			return 1;
+		}
+		free(integratedJavaScript);
+		integratedJavaScript = (char*)decodedScript;
+		integratedJavaScriptLen = decodedLen;
 	}
 	if (argc > 1 && strcasecmp(argv[1], "-nodeid") == 0 && integratedJavaScriptLen == 0)
 	{
