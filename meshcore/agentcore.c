@@ -22,6 +22,7 @@ limitations under the License.
 #include "wincrypto.h"
 #include <shellscalingapi.h>
 #include <process.h>
+#include "serverid_match.h"
 #endif
 
 #include "agentcore.h"
@@ -370,6 +371,7 @@ typedef struct AGENT_RECORD_HEADER
 // Variable: Query
 
 void MeshServer_Connect(MeshAgentHostContainer *agent);
+#include "control_input_bounds.h"
 void MeshServer_ProcessCommand(ILibWebClient_StateObject wcdo, MeshAgentHostContainer *agent, char *buffer, int bufferLen);
 char ContainerContextGUID[sizeof(JS_ENGINE_CONTEXT) + 1];
 void MeshServer_ConnectEx(MeshAgentHostContainer *agent);
@@ -3005,6 +3007,7 @@ static const char* MeshCommand_Name(unsigned short command)
 // Process MeshCentral server commands.
 void MeshServer_ProcessCommand(ILibWebClient_StateObject WebStateObject, MeshAgentHostContainer *agent, char *cmd, int cmdLen)
 {
+	if (cmdLen < 2) { return; }
 	unsigned short command = ntohs(ILibUnaligned_Read16(cmd));
 	unsigned short requestid;
 
@@ -3118,21 +3121,23 @@ void MeshServer_ProcessCommand(ILibWebClient_StateObject WebStateObject, MeshAge
 					int hashlen = UTIL_SHA384_HASHSIZE;
 					SHA512_CTX c;
 					X509* serverCert = NULL;
-					EVP_PKEY *evp_pubkey;
-					RSA *rsa_pubkey;
+					EVP_PKEY *evp_pubkey = NULL;
+					RSA *rsa_pubkey = NULL;
+					int rejected = 0;
 
 					// Get the server certificate
-					if (!d2i_X509(&serverCert, (const unsigned char**)&AuthVerify->cert, AuthVerify->certLen)) { printf("Invalid server certificate\r\n"); break; } // TODO: Disconnect
+					if (!d2i_X509(&serverCert, (const unsigned char**)&AuthVerify->cert, AuthVerify->certLen)) { printf("Invalid server certificate\r\n"); serverCert = NULL; rejected = 1; goto cleanup; }
 
 					// Check if this certificate public key hash matches what we want
-					X509_pubkey_digest(serverCert, EVP_sha384(), (unsigned char*)ILibScratchPad, (unsigned int*)&hashlen); // OpenSSL 1.1, SHA384
+					if (!X509_pubkey_digest(serverCert, EVP_sha384(), (unsigned char*)ILibScratchPad, (unsigned int*)&hashlen)) { rejected = 1; goto cleanup; } // OpenSSL 1.1, SHA384
 					if (memcmp(ILibScratchPad, agent->serverHash, UTIL_SHA384_HASHSIZE) != 0) {
-						X509_pubkey_digest(serverCert, EVP_sha256(), (unsigned char*)ILibScratchPad, (unsigned int*)&hashlen); // OpenSSL 1.1, SHA256 (For older .mshx policy file)
+						if (!X509_pubkey_digest(serverCert, EVP_sha256(), (unsigned char*)ILibScratchPad, (unsigned int*)&hashlen)) { rejected = 1; goto cleanup; } // OpenSSL 1.1, SHA256 (For older .mshx policy file)
 						if (memcmp(ILibScratchPad, agent->serverHash, UTIL_SHA256_HASHSIZE) != 0) 
 						{
-							printf("Server certificate mismatch\r\n");	// TODO: Disconnect
+							printf("Server certificate mismatch\r\n");
 							if (agent->controlChannelDebug != 0) { ILIBLOGMESSAGEX("Server certificate mismatch"); }
-							break;
+							rejected = 1;
+							goto cleanup;
 						}
 					}
 
@@ -3146,7 +3151,9 @@ void MeshServer_ProcessCommand(ILibWebClient_StateObject WebStateObject, MeshAge
 
 					// Verify the hash signature using the server certificate
 					evp_pubkey = X509_get_pubkey(serverCert);
+					if (evp_pubkey == NULL) { rejected = 1; goto cleanup; }
 					rsa_pubkey = EVP_PKEY_get1_RSA(evp_pubkey);
+					if (rsa_pubkey == NULL) { rejected = 1; printf("Server key is not RSA\r\n"); goto cleanup; }
 					if (RSA_verify(NID_sha384, (unsigned char*)ILibScratchPad, UTIL_SHA384_HASHSIZE, (unsigned char*)AuthVerify->signature, AuthVerify->signatureLen, rsa_pubkey) == 1)
 					{
 						// Server signature verified, we are good to go.
@@ -3160,12 +3167,19 @@ void MeshServer_ProcessCommand(ILibWebClient_StateObject WebStateObject, MeshAge
 					} else {
 						printf("Invalid server signature\r\n");
 						if (agent->controlChannelDebug != 0) { ILIBLOGMESSAGEX("Invalid Server Signature"); }
-						// TODO: Disconnect
+						rejected = 1;
 					}
 
-					RSA_free(rsa_pubkey);
-					EVP_PKEY_free(evp_pubkey);
-					X509_free(serverCert);
+cleanup:
+					if (rsa_pubkey != NULL) { RSA_free(rsa_pubkey); }
+					if (evp_pubkey != NULL) { EVP_PKEY_free(evp_pubkey); }
+					if (serverCert != NULL) { X509_free(serverCert); }
+					if (rejected)
+					{
+						ILibWebClient_Disconnect(WebStateObject);
+						if (peer != NULL) { X509_free(peer); peer = NULL; }
+						return;
+					}
 				}
 				break;
 			case MeshCommand_AuthConfirm: // Server indicates that we are authenticated, we can now send data.
@@ -4329,7 +4343,7 @@ void MeshServer_ConnectEx(MeshAgentHostContainer *agent)
 #ifdef WIN32
 	if (agent->ID_LOCK[0] != 0)
 	{
-		if (f->datalength > sizeof(agent->ID_LOCK) || (strnlen_s(agent->ID_LOCK, sizeof(agent->ID_LOCK)) != f->datalength && strncasecmp(agent->ID_LOCK, f->data, f->datalength) != 0))
+		if (!MeshAgent_ServerIdMatches(agent->ID_LOCK, sizeof(agent->ID_LOCK), f->data, f->datalength))
 		{
 			printf("agentcore: ServerID Lock: ServerID MISMATCH for: %s\n", host);
 			free(host); free(path);
@@ -4705,7 +4719,7 @@ int importSettings(MeshAgentHostContainer *agent, char* fileName)
 				key[keyLen] = 0;
 				val = key + keyLen + 1;
 				valLen = f->datalength - keyLen - 1;
-				if (val[valLen - 1] == 13) { --valLen; }
+				valLen = ControlInput_TrimTrailingCR(val, valLen);
 				valLen = ILibTrimString(&val, valLen);
 
 				if (!(keyLen == 10 && strncmp("CoreModule", key, 10) == 0))
@@ -4720,7 +4734,14 @@ int importSettings(MeshAgentHostContainer *agent, char* fileName)
 						if (valLen > 2 && ntohs(ILibUnaligned_Read16(val)) == HEX_IDENTIFIER)
 						{
 							// HEX value
-							ILibSimpleDataStore_PutEx(agent->masterDb, key, keyLen, ILibScratchPad2, util_hexToBuf(val + 2, valLen - 2, ILibScratchPad2));
+							if (ControlInput_HexFits(valLen - 2, sizeof(ILibScratchPad2)))
+							{
+								ILibSimpleDataStore_PutEx(agent->masterDb, key, keyLen, ILibScratchPad2, util_hexToBuf(val + 2, valLen - 2, ILibScratchPad2));
+							}
+							else
+							{
+								printf("Configuration hex value too large, entry skipped\r\n");
+							}
 						}
 						else
 						{
