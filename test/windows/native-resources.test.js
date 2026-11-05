@@ -920,7 +920,7 @@ exports.uiLive = function ()
     var functions = source.substring(source.indexOf('function RGB('), source.indexOf('function windows_notifybar_check('));
     var gm = require('_GenericMarshal');
     var api = new Function('GM', 'process', 'Buffer', 'SmoothingModeAntiAlias', 'InterpolationModeBicubic',
-        registration + functions + '\nreturn { image: getScaledImage, release: windows_notifybar_releaseImages };')(gm, process, Buffer, 5, 8);
+        registration + functions + '\nreturn { image: getScaledImage, release: windows_notifybar_releaseImages };')(gm, process, Buffer, 5, 7);
     var icon = /const x_icon = '([^']+)'/.exec(source)[1];
     var user32 = gm.CreateNativeProxy('user32.dll');
     user32.CreateMethod('GetGuiResources');
