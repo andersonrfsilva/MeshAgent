@@ -55,11 +55,7 @@ function empty_func2()
 //
 function ipc_invoke(method, args)
 {
-    var d, h = Buffer.alloc(4);
-    d = Buffer.from(JSON.stringify({ command: 'invoke', value: { method: method, args: args } }));
-    h.writeUInt32LE(d.length + 4);
-    this._control.write(h);
-    this._control.write(d);
+    this._control.write(require('ipc-frames').encode({ command: 'invoke', value: { method: method, args: args } }));
 }
 
 function ipc1_finalized()
@@ -80,50 +76,123 @@ function ipc2_server_finalized()
 }
 
 //
-// Secondary Connection handler function that is called on IPC connection, to initialize some back pointers
+// Returns numBytes of cryptographic randomness as hex. Throws if the native RNG is unavailable; there is no weaker fallback.
 //
-function ipc2_connection(s)
+function newHex(numBytes)
 {
-    this.parent._control = s;
-    this.parent._control._parent = this;
-    this.close();
-    this.parent.invoke = ipc_invoke;
-    s.on('end', empty_func2); // DO NOT DELETE this line! 
-    s.on('~', ipc2_finalized);
+    var b = require('EncryptionStream').GenerateRandom(numBytes);
+    if (b == null || b.length != numBytes) { throw ('Secure random generator unavailable'); }
+    return (b.toString('hex'));
 }
 
 //
-// Primary Connection handler function that is called on IPC connection, that is used to initialize the child process
+// Close a socket that failed authentication or framing. Only that socket is affected.
 //
-function ipc_connection(s)
+function dropSocket(s)
 {
-    this.parent._client = s;
-    this.parent._client._parent = this;
-    this.close();
-    var d, h = Buffer.alloc(4);
-    s.descriptorMetadata = 'win-dispatcher, ' + this.parent.options.launch.module + '.' + this.parent.options.launch.method + '()'; // Set metadata for FDSNAPSHOT
+    try { if (typeof (s.destroy) == 'function') { s.destroy(); } else { s.end(); } } catch (x) { }
+}
 
-    for (var m in this.parent.options.modules)
+function removeCandidate(srv, s)
+{
+    var i;
+    if (srv._candidates && (i = srv._candidates.indexOf(s)) >= 0) { srv._candidates.splice(i, 1); }
+}
+
+// Data handler for every framed socket; the parser is kept in s._frames
+function framed_data(c)
+{
+    this._frames.push(c);
+}
+
+// The child cannot trust a parent that sends invalid frames
+function frame_error_exit()
+{
+    process.exit();
+}
+
+//
+// Connection handler for both pipes. The first connection is NOT trusted: every connection is a candidate until its
+// first frame is a valid { command: 'auth', token: <token>, channel: <this pipe's channel> }. Nothing is sent to a
+// candidate before that, and a bad candidate only closes itself.
+//
+function candidate_connection(s)
+{
+    var srv = this;
+    srv._candidates.push(s);
+    s._authed = false;
+    s.on('error', empty_func2);
+    s.on('close', function () { removeCandidate(srv, s); });
+    s._frames = require('ipc-frames').create(function (cmd)
     {
-        // Enumerate each module passed in, and pass it along to the child via IPC
-        d = Buffer.from(JSON.stringify({ command: 'addModule', value: { name: this.parent.options.modules[m].name, js: this.parent.options.modules[m].script } }));
-        h.writeUInt32LE(d.length + 4);
-        s.write(h);
-        s.write(d);
+        if (s._authed) { return; }  // The child sends nothing after authentication on the control channel
+        if (require('ipc-frames').isAuth(cmd, srv._token, srv._channel)) { s._authed = true; dispatcher_authenticated(srv, s); }
+        else { s._frames.detach(); removeCandidate(srv, s); dropSocket(s); }
+    }, function () { removeCandidate(srv, s); dropSocket(s); });
+    s.on('data', framed_data);
+}
+
+//
+// A candidate authenticated. Publish its channel; the connection event fires only when BOTH channels are authenticated.
+//
+function dispatcher_authenticated(srv, s)
+{
+    var i, d, p = srv.parent;
+    for (i = 0; i < srv._candidates.length; ++i) { if (srv._candidates[i] != s) { dropSocket(srv._candidates[i]); } }
+    srv._candidates = [];
+    if (p == null) { dropSocket(s); return; }
+
+    if (srv._channel == 'control')
+    {
+        // Secondary channel: stays framed
+        p._control = s;
+        p._controlAuthed = true;
+        s._parent = srv;
+        srv.close();
+        p.invoke = ipc_invoke;
+        s.on('end', empty_func2); // DO NOT DELETE this line! 
+        s.on('~', ipc2_finalized);
+    }
+    else
+    {
+        // Primary channel: switches from framing to a raw stream. Keep any bytes that arrived with the auth frame.
+        s._tail = s._frames.detach();
+        s.removeListener('data', framed_data);
+        s.pause();
+        p._client = s;
+        p._primaryAuthed = s;
+        s._parent = srv;
+        srv.close();
+        s.descriptorMetadata = 'win-dispatcher, ' + p.options.launch.module + '.' + p.options.launch.method + '()'; // Set metadata for FDSNAPSHOT
+
+        for (var m in p.options.modules)
+        {
+            // Enumerate each module passed in, and pass it along to the child via IPC
+            s.write(require('ipc-frames').encode({ command: 'addModule', value: { name: p.options.modules[m].name, js: p.options.modules[m].script } }));
+        }
+
+        // Launch the specified module/function via IPC
+        s.write(require('ipc-frames').encode({ command: 'launch', value: { split: p.options.launch.split ? true : false, module: p.options.launch.module, method: p.options.launch.method, args: p.options.launch.args } }));
+        s.on('~', ipc1_finalized);
     }
 
-    // Launch the specified module/function via IPC
-    d = Buffer.from(JSON.stringify({ command: 'launch', value: { split: this.parent.options.launch.split ? true : false, module: this.parent.options.launch.module, method: this.parent.options.launch.method, args: this.parent.options.launch.args } }));
-    h.writeUInt32LE(d.length + 4);
-    s.write(h);
-    s.write(d);
-    s.on('~', ipc1_finalized);
-    this.parent.emit('connection', s);
+    if (p._primaryAuthed != null && p._controlAuthed)
+    {
+        s = p._primaryAuthed;
+        p._primaryAuthed = null;
+        d = s._tail;
+        s._tail = null;
+        p.emit('connection', s);
+        if (d != null && d.length > 0) { s.unshift(d); }
+    }
 }
 
 // Shutdown the IPC to the child. The child will detect this and shutdown as well.
 function dispatcher_shutdown()
 {
+    var i;
+    for (i = 0; this._ipc && i < this._ipc._candidates.length; ++i) { dropSocket(this._ipc._candidates[i]); }
+    for (i = 0; this._ipc2 && i < this._ipc2._candidates.length; ++i) { dropSocket(this._ipc2._candidates[i]); }
     this._ipc.close();
     this._ipc2.close();
     this._ipc = null;
@@ -138,7 +207,6 @@ function dispatch(options)
     // These are the minimum options that MUST be passed in
     if (!options || !options.modules || !options.launch || !options.launch.module || !options.launch.method || !options.launch.args) { throw ('Invalid Parameters'); }
 
-    var ipcInteger
     var ret = { options: options };
     require('events').EventEmitter.call(ret, true).createEvent('connection');
 
@@ -153,28 +221,26 @@ function dispatch(options)
     ret._ipc.once('~', ipc1_server_finalized);
     ret._ipc2.once('~', ipc2_server_finalized);
 
-    while (true)
-    {
-        ipcInteger = require('tls').generateRandomInteger('1000', '9999');
-        ret._ipcPath = '\\\\.\\pipe\\taskRedirection-' + ipcInteger;
-        
-        try
-        {
-            ret._ipc.listen({ path: ret._ipcPath, writableAll: true });
-            ret._ipc2.listen({ path: ret._ipcPath + 'C', writableAll: true });
-            break;
-        }
-        catch (x)
-        {
-        }
-    }
+    // Fresh per-dispatch secrets. There is deliberately no fallback to a weaker random source.
+    var token = newHex(16);
+    var ipcId = newHex(8);
+    ret._ipcPath = '\\\\.\\pipe\\taskRedirection-' + ipcId;
+    ret._ipc._token = token; ret._ipc._channel = 'primary'; ret._ipc._candidates = [];
+    ret._ipc2._token = token; ret._ipc2._channel = 'control'; ret._ipc2._candidates = [];
+
+    // Cross-session launches (explicit user/uid) need the other user's access to the pipes, so only then are they writable by all.
+    // Same-owner launches keep the default ACL. The token only defends against accidental or hostile first connectors;
+    // it is not a boundary against administrators or anyone who can read the child's command line.
+    var all = (options.user != null || options.uid != null);
+    ret._ipc.listen({ path: ret._ipcPath, writableAll: all });
+    ret._ipc2.listen({ path: ret._ipcPath + 'C', writableAll: all });
 
     //
     // The child process will hide the console, and then initalize as a client to the parent process
     //
-    var str = Buffer.from("require('win-console').hide();require('win-dispatcher').connect('" + ipcInteger + "');").toString('base64');
-    ret._ipc2.once('connection', ipc2_connection);
-    ret._ipc.once('connection', ipc_connection);
+    var str = Buffer.from("require('win-console').hide();require('win-dispatcher').connect(" + JSON.stringify(ipcId) + "," + JSON.stringify(token) + ");").toString('base64');
+    ret._ipc2.on('connection', candidate_connection);
+    ret._ipc.on('connection', candidate_connection);
     ret.close = dispatcher_shutdown;
 
     try
@@ -281,32 +347,27 @@ function dispatch(options)
 // This function is called by the child process, so that it can act as client to the parent process
 // It contains all the logic to establish the two IPC channels
 //
-function connect(ipc)
+function connect(ipc, token)
 {
+    var frames = require('ipc-frames');
     var ipcPath = '\\\\.\\pipe\\taskRedirection-' + ipc;
     global.ipc2Client = require('net').createConnection({ path: ipcPath + 'C' }, function ()
     {
         //
         // This is the secondary channel, that is used as a control channel after the child operation is launched
+        // It stays framed for its whole life.
         //
-        this.on('data', function (c)
+        this._frames = frames.create(function (cmd)
         {
-            var cLen = c.readUInt32LE(0);
-            if (cLen > c.length)
-            {
-                this.unshift(c);
-                return;
-            }
-            var cmd = JSON.parse(c.slice(4, cLen).toString());
             switch (cmd.command)
             {
                 case 'invoke':
                     global._proxyStream[cmd.value.method].apply(global._proxyStream, cmd.value.args);
                     break;
             }
-
-            if (cLen < c.length) { this.unshift(c.slice(cLen)); }
-        });
+        }, frame_error_exit);
+        this.on('data', framed_data);
+        this.write(frames.authFrame(token, 'control'));    // Listeners are installed, so authenticate
     });
     global.ipcClient = require('net').createConnection({ path: ipcPath }, function ()
     {
@@ -314,16 +375,10 @@ function connect(ipc)
         // This is the primary IPC channel. It is used to establish/initialize what will run in the child process
         // It will ultimately result in a stream object being piped to whatever function is launched
         //
+        var sock = this;
         this.on('close', function () { process.exit(); });
-        this.on('data', function (c)
+        this._frames = frames.create(function (cmd)
         {
-            var cLen = c.readUInt32LE(0);
-            if (cLen > c.length)
-            {
-                this.unshift(c);
-                return;
-            }
-            var cmd = JSON.parse(c.slice(4, cLen).toString());
             switch (cmd.command)
             {
                 case 'addModule':
@@ -332,24 +387,31 @@ function connect(ipc)
                 case 'launch':                                      // Launches the specified module/function
                     var obj = require(cmd.value.module);
                     global._proxyStream = obj[cmd.value.method].apply(obj, cmd.value.args);
+
+                    // From here on, this channel is a raw stream. Stop parsing frames, and keep any bytes that
+                    // arrived in the same data event as the launch command, so they are delivered exactly once.
+                    var tail = sock._frames.detach();
+                    sock.removeListener('data', framed_data);
                     if (cmd.value.split)
                     {
-                        global._proxyStream.out.pipe(this, { end: false });
-                        this.pipe(global._proxyStream.in, { end: false });
+                        global._proxyStream.out.pipe(sock, { end: false });
+                        sock.pipe(global._proxyStream.in, { end: false });
                         global._proxyStream.out.on('end', function () { process.exit(); });
+                        if (tail.length > 0) { global._proxyStream.in.write(tail); }
                     }
                     else
                     {
-                        global._proxyStream.pipe(this, { end: false });
-                        this.pipe(global._proxyStream, { end: false });
+                        global._proxyStream.pipe(sock, { end: false });
+                        sock.pipe(global._proxyStream, { end: false });
                         global._proxyStream.on('end', function () { process.exit(); });
+                        if (tail.length > 0) { global._proxyStream.write(tail); }
                     }
-                    this.on('end', function () { process.exit(); });
+                    sock.on('end', function () { process.exit(); });
                     break;
             }
-
-            if (cLen < c.length) { this.unshift(c.slice(cLen)); }
-        });
+        }, frame_error_exit);
+        this.on('data', framed_data);
+        this.write(frames.authFrame(token, 'primary'));    // Listeners are installed, so authenticate
     });
     global.ipcClient.on('error', function () { process.exit(); });
     global.ipc2Client.on('error', function () { process.exit(); });
