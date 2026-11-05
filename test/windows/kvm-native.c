@@ -120,6 +120,10 @@ static void sasExpect(BOOL exists, DWORD expectedType, const void *expected, DWO
 		return;
 	}
 	SAS_CHECK(status == ERROR_SUCCESS);
+	if (type != expectedType || size != expectedSize)
+	{
+		fprintf(stderr, "sas snapshot mismatch: expected type=%lu bytes=%lu; actual type=%lu bytes=%lu\n", expectedType, expectedSize, type, size);
+	}
 	SAS_CHECK(type == expectedType && size == expectedSize);
 	SAS_CHECK(size == 0 || memcmp(data, expected, size) == 0);
 }
@@ -194,7 +198,7 @@ static void sasMutexSecurity(void)
 int test_sas(void)
 {
 	DWORD value, exitCode;
-	const BYTE raw[] = { 0xff, 0x00, 0x34, 0xd8, 0x01, 0x00 };
+	const BYTE raw[] = { 0xff, 0x00, 0x34, 0xd8, 0x01, 0x00, 0x00, 0x00 };
 	const BYTE external[] = { 0, 1, 2, 3, 4, 5 };
 	HANDLE first, second;
 	int i;
@@ -227,6 +231,7 @@ int test_sas(void)
 		DWORD size = i == 2 ? 0 : sizeof(raw);
 		sasReset();
 		sasPut(type, raw, size);
+		sasExpect(TRUE, type, raw, size);
 		SAS_CHECK(kvm_sendSas(sasCallback) == ERROR_SUCCESS);
 		sasExpect(TRUE, type, raw, size);
 		SAS_CHECK(sasCalls == 1 && sasWrites == 2);
@@ -637,6 +642,11 @@ static int failStage, queueCount, cursorCount, gdiCount, transitions, ownershipC
 static int holdStage, initFails;
 static HANDLE stageEntered, stageRelease;
 static DWORD expectedOwner;
+char *ILibCriticalLog(const char *msg, const char *file, int line, int user1, int user2)
+{
+	fprintf(stderr, "production critical log: %s:%d (%d,%d) %s\n", file, line, user1, user2, msg == NULL ? "" : msg);
+	return "";
+}
 static void renderAssert(void) { RENDER_CHECK(GetCurrentThreadId() == expectedOwner); ++ownershipChecks; }
 static int renderStage(int stage)
 {
@@ -869,6 +879,215 @@ int main(int argc, char **argv)
 	if (all || strcmp(which, "Frames") == 0) { if (test_frames()) { return 1; } }
 	if (all || strcmp(which, "Input") == 0) { if (test_input()) { return 1; } }
 	if (all || strcmp(which, "Sas") == 0) { if (test_sas()) { return 1; } }
+	return 0;
+}
+#endif
+
+#ifdef KVM_NATIVE_MASTER
+#include <winsock2.h>
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <limits.h>
+#include "meshcore/KVM/Windows/kvm.h"
+#include "meshcore/meshdefines.h"
+#include "microstack/ILibParsers.h"
+#include "microstack/ILibProcessPipe.h"
+#include "microstack/ILibRemoteLogging.h"
+
+static LONG ThreadRunning;
+static HANDLE kvmthread;
+static int g_shutdown = 999, g_restartcount, g_slavekvm, kvmConsoleMode;
+static int gProcessTSID, gRemoteMouseRenderDefault;
+static ILibProcessPipe_SpawnTypes gProcessSpawnType;
+static ILibProcessPipe_Process gChildProcess;
+#pragma pack(push, 1)
+typedef struct KVMDebugLog
+{
+	unsigned short length;
+	unsigned short logType;
+	unsigned short logFlags;
+	char logData[];
+} KVMDebugLog;
+#pragma pack(pop)
+static void *masterManager;
+static char *masterExecutable;
+static HANDLE masterProcess;
+static int masterExited, masterPicture, masterStopping, masterFailure, masterCycle;
+static DWORD masterHandles[3], masterPID, masterSession;
+static ULONGLONG masterStarted, masterStopStarted;
+static int masterPollToken;
+static ILibProcessPipe_Process_ExitHandler masterExitHandler;
+
+// Observe the real exit callback; registration, process creation and timers remain production implementations.
+static void masterObserveExit(ILibProcessPipe_Process child, int code, void *user)
+{
+	masterExitHandler(child, code, user);
+	masterExited = 1;
+}
+static void masterObserveHandlers(ILibProcessPipe_Process child, int size, ILibProcessPipe_Process_ExitHandler onExit, ILibProcessPipe_Process_OutputHandler onOut, ILibProcessPipe_Process_OutputHandler onErr, ILibProcessPipe_Process_SendOKHandler onSend, void *user)
+{
+	masterExitHandler = onExit;
+	ILibProcessPipe_Process_AddHandlers(child, size, masterObserveExit, onOut, onErr, onSend, user);
+}
+static DWORD WINAPI kvm_console_mainloop(LPVOID parameters)
+{
+	UNREFERENCED_PARAMETER(parameters);
+	fprintf(stderr, "master test must never enter the console path\n");
+	ExitProcess(1);
+	return 1;
+}
+int kvm_relay_feeddata(char *buffer, int length, ILibKVM_WriteHandler writer, void *reserved)
+{
+	UNREFERENCED_PARAMETER(writer); UNREFERENCED_PARAMETER(reserved);
+	if (gChildProcess == NULL) { return 0; }
+	return ILibProcessPipe_Process_WriteStdIn(gChildProcess, buffer, length, ILibTransport_MemoryOwnership_USER) == ILibTransport_DoneState_ERROR ? 0 : length;
+}
+int kvm_relay_restart(int, void *, char *, ILibKVM_WriteHandler, void *);
+#define ILibProcessPipe_Process_AddHandlers masterObserveHandlers
+#define KVMDEBUG(...)
+#define KVMDEBUG2(...)
+#include "kvm-relay-production.inc"
+#undef ILibProcessPipe_Process_AddHandlers
+
+static void masterFail(const char *reason)
+{
+	if (!masterFailure) { fprintf(stderr, "master BLOCKED/FAIL cycle=%d pid=%lu: %s\n", masterCycle, masterPID, reason); }
+	masterFailure = 1;
+	if (!masterStopping)
+	{
+		masterStopping = 1;
+		masterStopStarted = GetTickCount64();
+		kvm_cleanup();
+	}
+}
+static ILibTransport_DoneState masterWrite(char *data, int length, void *reserved)
+{
+	unsigned short command;
+	UNREFERENCED_PARAMETER(reserved);
+	if (data == NULL)
+	{
+		masterFail("capture session closed before a complete picture");
+		return ILibTransport_DoneState_COMPLETE;
+	}
+	if (length < 4) { masterFail("short forwarded frame"); return ILibTransport_DoneState_ERROR; }
+	memcpy(&command, data, 2);
+	command = ntohs(command);
+	if (command == MNG_JUMBO && length >= 12)
+	{
+		memcpy(&command, data + 8, 2);
+		command = ntohs(command);
+	}
+	if (command == MNG_KVM_PICTURE) { masterPicture = 1; }
+	return ILibTransport_DoneState_COMPLETE;
+}
+static int masterBegin(void)
+{
+	char unpause[5] = { 0, MNG_KVM_PAUSE, 0, 5, 0 };
+	char expected[64];
+	char *metadata;
+	masterExited = masterPicture = masterStopping = 0;
+	masterStarted = GetTickCount64();
+	if (!kvm_relay_setup(masterExecutable, masterManager, masterWrite, NULL, (int)masterSession))
+	{
+		masterFail("real child spawn failed; interactive user token/desktop required");
+		return 0;
+	}
+	masterPID = ILibProcessPipe_Process_GetPID(gChildProcess);
+	masterProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, masterPID);
+	metadata = ILibProcessPipe_Process_GetMetadata(gChildProcess);
+	sprintf_s(expected, sizeof(expected), "Child KVM (pid: %lu) [EXIT]", masterPID);
+	if (!masterProcess || !metadata || strcmp(metadata, expected) != 0)
+	{
+		masterFail("child PID handle or production metadata missing");
+		return 0;
+	}
+	printf("master cycle=%d pid=%lu metadata=%s\n", masterCycle, masterPID, metadata);
+	if (kvm_relay_feeddata(unpause, sizeof(unpause), masterWrite, NULL) != sizeof(unpause))
+	{
+		masterFail("could not send real child unpause command");
+		return 0;
+	}
+	return 1;
+}
+static void masterPoll(void *unused)
+{
+	DWORD count;
+	ULONGLONG now = GetTickCount64();
+	UNREFERENCED_PARAMETER(unused);
+	if (!masterStopping)
+	{
+		if (masterExited || g_restartcount != 0) { masterFail("child exited or restarted during live capture"); }
+		else if (now - masterStarted >= 500)
+		{
+			masterStopping = 1;
+			masterStopStarted = now;
+			kvm_cleanup();
+		}
+	}
+	if (masterStopping)
+	{
+		if (masterExited && (masterProcess == NULL || WaitForSingleObject(masterProcess, 0) == WAIT_OBJECT_0))
+		{
+			// The real process-pipe exit dispatch has returned and destroyed its pipes before this timer runs.
+			if (masterProcess != NULL) { CloseHandle(masterProcess); masterProcess = NULL; }
+			if (masterFailure) { ILibStopChain(gILibChain); return; }
+			if (masterCycle == 5 || masterCycle == 10 || masterCycle == 20)
+			{
+				if (!GetProcessHandleCount(GetCurrentProcess(), &count)) { masterFail("GetProcessHandleCount failed"); }
+				else
+				{
+					masterHandles[masterCycle == 5 ? 0 : (masterCycle == 10 ? 1 : 2)] = count;
+					printf("master handles cycle=%d count=%lu\n", masterCycle, count);
+				}
+			}
+			if (masterCycle == 20 || masterFailure)
+			{
+				if (masterHandles[0] != masterHandles[1] || masterHandles[1] != masterHandles[2]) { masterFail("post-cleanup handle samples are not flat"); }
+				ILibStopChain(gILibChain);
+				return;
+			}
+			++masterCycle;
+			masterBegin();
+		}
+		else if (now - masterStopStarted > 5000)
+		{
+			masterFail("child exit/pipe cleanup did not complete within 5 seconds");
+			ILibStopChain(gILibChain);
+			return;
+		}
+	}
+	ILibLifeTime_AddEx(ILibGetBaseTimer(gILibChain), &masterPollToken, 50, masterPoll, NULL);
+}
+static void masterStart(void *unused)
+{
+	UNREFERENCED_PARAMETER(unused);
+	masterBegin();
+	masterPoll(NULL);
+}
+int main(int argc, char **argv)
+{
+	WSADATA sockets;
+	void *chain;
+	if (argc != 2) { fprintf(stderr, "usage: kvm-native-master.exe <real-agent.exe>\n"); return 1; }
+	masterExecutable = argv[1];
+	masterSession = WTSGetActiveConsoleSessionId();
+	if (masterSession == 0xFFFFFFFF) { fprintf(stderr, "master BLOCKED: no active console session\n"); return 1; }
+	if (WSAStartup(MAKEWORD(2, 2), &sockets) != 0) { return 1; }
+	chain = ILibCreateChain();
+	masterManager = ILibProcessPipe_Manager_Create(chain);
+	if (masterManager == NULL) { fprintf(stderr, "master FAIL: no real pipe manager\n"); return 1; }
+	ILibLifeTime_AddEx(ILibGetBaseTimer(chain), &masterPollToken, 0, masterStart, NULL);
+	ILibStartChain(chain);
+	if (masterProcess != NULL)
+	{
+		if (WaitForSingleObject(masterProcess, 5000) != WAIT_OBJECT_0) { masterFailure = 1; }
+		CloseHandle(masterProcess);
+	}
+	WSACleanup();
+	if (masterFailure || masterCycle != 20) { return 1; }
+	puts("master cycles=20 PASS");
 	return 0;
 }
 #endif
