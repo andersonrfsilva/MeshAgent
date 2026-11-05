@@ -25,5 +25,6 @@ extern int failures;
 
 void test_datastore(void);
 void test_kvm_safety(void);
+void test_microstack_fixes(void);
 
 #endif

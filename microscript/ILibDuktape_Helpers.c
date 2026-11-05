@@ -1277,8 +1277,10 @@ void Duktape_Console_LogEx(duk_context *ctx, ILibDuktape_LogTypes logType, char 
 	if (ctx != NULL && format != NULL)
 	{
 		va_start(argptr, format);
-		len += vsnprintf(dest + len, sizeof(dest) - len, format, argptr);
+		len = vsnprintf(dest, sizeof(dest), format, argptr);
 		va_end(argptr);
+		if (len < 0) { len = 0; }
+		else if (len > (int)sizeof(dest) - 1) { len = (int)sizeof(dest) - 1; } // Truncated: only bytes actually stored
 	}
 
 	Duktape_Console_Log(ctx, duk_ctx_chain(ctx), logType, dest, (duk_size_t)len);

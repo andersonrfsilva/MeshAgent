@@ -74,6 +74,7 @@ limitations under the License.
 #endif
 
 #include <time.h>
+#include <limits.h>
 
 #if defined(__APPLE__) || defined(_FREEBSD) || defined(_OPENBSD)
 #include <ifaddrs.h>
@@ -1654,40 +1655,56 @@ ILibExportMethod unsigned short ILibStartDefaultLoggerEx(void* chain, unsigned s
 //
 char* ILibDecompressString(unsigned char* CurrentCompressed, const int bufferLength, const int DecompressedLength)
 {
-	unsigned char *RetVal = (unsigned char*)malloc(DecompressedLength+1);
-	unsigned char *CurrentUnCompressed = RetVal;
-	unsigned char *EndPtr = RetVal + DecompressedLength;
+	unsigned char *RetVal;
+	unsigned char *CurrentUnCompressed;
+	unsigned char *EndPtr;
+	unsigned char *InputEnd;
 	int offset,length;
-	if (RetVal == NULL) ILIBCRITICALEXIT(254);
+	int i;
 
-	UNREFERENCED_PARAMETER( bufferLength );
+	if (CurrentCompressed == NULL || bufferLength < 0 || DecompressedLength < 0 || DecompressedLength == INT_MAX) { return(NULL); }
+
+	RetVal = (unsigned char*)malloc((size_t)DecompressedLength + 1);
+	if (RetVal == NULL) ILIBCRITICALEXIT(254);
+	CurrentUnCompressed = RetVal;
+	EndPtr = RetVal + DecompressedLength;
+	InputEnd = CurrentCompressed + bufferLength;
+
+	if (DecompressedLength == 0) { RetVal[0] = 0; return((char*)RetVal); }
 
 	do
 	{
 		// UnCompressed Data Block
-		memcpy_s(CurrentUnCompressed, (int)*CurrentCompressed, CurrentCompressed + 1, (int)*CurrentCompressed);
-		MEMCHECK(assert((int)*CurrentCompressed <= (DecompressedLength+1) );)
-
-		CurrentUnCompressed += (int)*CurrentCompressed;
-		CurrentCompressed += 1+((int)*CurrentCompressed);
+		if (CurrentCompressed >= InputEnd) { goto malformed; } // Literal length byte
+		length = (int)*CurrentCompressed;
+		CurrentCompressed += 1;
+		if (length > (int)(InputEnd - CurrentCompressed)) { goto malformed; } // Literal span exceeds input
+		if (length > (int)(EndPtr - CurrentUnCompressed)) { goto malformed; } // Literal span exceeds output
+		memcpy_s(CurrentUnCompressed, length, CurrentCompressed, length);
+		CurrentUnCompressed += length;
+		CurrentCompressed += length;
 
 		// CompressedBlock
-#ifdef REQUIRES_MEMORY_ALIGNMENT
-		length = (unsigned short)((*(CurrentCompressed)) & 63);
-		offset = ((unsigned short)(*(CurrentCompressed+1))<<2) + (((unsigned short)(*(CurrentCompressed))) >> 6);
-#else
-		length = (*((unsigned short*)(CurrentCompressed)))&((unsigned short)63);
-		offset = (*((unsigned short*)(CurrentCompressed)))>>6;
-#endif
-		memcpy_s(CurrentUnCompressed, length, CurrentUnCompressed - offset, length);
-		MEMCHECK(assert(length <= (DecompressedLength+1)-(CurrentUnCompressed - RetVal));)
-
+		if (InputEnd - CurrentCompressed < 2) { goto malformed; }
+		length = CurrentCompressed[0] & 63;
+		offset = ((int)CurrentCompressed[1] << 2) + (CurrentCompressed[0] >> 6);
 		CurrentCompressed += 2;
-		CurrentUnCompressed += length;
+		if (length > 0)
+		{
+			if (offset == 0 || offset > (int)(CurrentUnCompressed - RetVal)) { goto malformed; } // Backreference outside produced data
+			if (length > (int)(EndPtr - CurrentUnCompressed)) { goto malformed; }
+			// Byte-wise forward copy, so overlapping backreferences repeat as intended
+			for (i = 0; i < length; ++i) { CurrentUnCompressed[i] = CurrentUnCompressed[i - offset]; }
+			CurrentUnCompressed += length;
+		}
 	} while (CurrentUnCompressed < EndPtr);
 
 	RetVal[DecompressedLength] = 0;
 	return((char*)RetVal);
+
+malformed:
+	free(RetVal);
+	return(NULL);
 }
 
 void ILibChain_RunOnMicrostackThreadSink_Abort(void *obj)
@@ -11509,33 +11526,34 @@ void ILibLinkedList_FileBacked_SaveRoot(ILibLinkedList_FileBacked_Root* root)
 	if (fwrite(root, sizeof(char), sizeof(ILibLinkedList_FileBacked_Root), source)) {};
 	fflush(source);
 }
+// Reads one record into the scratch buffer. The scratch space ends where the stored path begins (ptr[1]), so it must never be exceeded.
+static ILibLinkedList_FileBacked_Node* ILibLinkedList_FileBacked_ReadRecord(FILE *source, unsigned int position, char *buffer, size_t capacity)
+{
+	ILibLinkedList_FileBacked_Node *node = (ILibLinkedList_FileBacked_Node*)buffer;
+	const size_t headerSize = 2 * sizeof(unsigned int);
+
+	if (capacity < headerSize) { return(NULL); }
+	if (fseek(source, position, SEEK_SET) != 0) { return(NULL); }
+	if (fread(buffer, sizeof(char), headerSize, source) != headerSize) { return(NULL); }
+	if ((size_t)node->dataLen > capacity - headerSize) { return(NULL); }
+	if (fread(buffer + headerSize, sizeof(char), node->dataLen, source) != node->dataLen) { return(NULL); }
+	return(node);
+}
 ILibLinkedList_FileBacked_Node* ILibLinkedList_FileBacked_ReadNext(ILibLinkedList_FileBacked_Root* root, ILibLinkedList_FileBacked_Node* current)
 {
 	void **ptr = ILibMemory_GetExtraMemory(root, sizeof(ILibLinkedList_FileBacked_Root));
 	FILE* source = (FILE*)ptr[0];
 	char* buffer = (char*)&ptr[2];
+	size_t capacity = (size_t)((char*)ptr[1] - buffer);
 	ILibLinkedList_FileBacked_Node *retVal = NULL;
-	size_t br;
 
 	if (current == NULL)
 	{
-		if (root->head > 0)
-		{
-			retVal = (ILibLinkedList_FileBacked_Node*)(buffer);
-			fseek(source, root->head, SEEK_SET);
-			br = fread(buffer, sizeof(char), 2 * sizeof(unsigned int), source);
-			if (fread(buffer + br, sizeof(char), retVal->dataLen, source) != retVal->dataLen) { retVal = NULL; }
-		}
+		if (root->head > 0) { retVal = ILibLinkedList_FileBacked_ReadRecord(source, root->head, buffer, capacity); }
 	}
 	else
 	{
-		if (current->next > 0)
-		{
-			retVal = (ILibLinkedList_FileBacked_Node*)(buffer);
-			fseek(source, current->next, SEEK_SET);
-			br = fread(buffer, sizeof(char), 2 * sizeof(unsigned int), source);
-			if (fread(buffer + br, sizeof(char), retVal->dataLen, source) != retVal->dataLen) { retVal = NULL; }
-		}
+		if (current->next > 0) { retVal = ILibLinkedList_FileBacked_ReadRecord(source, current->next, buffer, capacity); }
 	}
 
 	return retVal;

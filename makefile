@@ -750,12 +750,12 @@ all: $(EXENAME) $(LIBNAME)
 
 # Native ASan/UBSan regression harness. Compiles its sources directly with the host compiler
 # and never reuses release objects. Later suites add their C files here and are called from main() in test_parsers.c.
-TEST_SOURCES = test/native/test_parsers.c test/native/test_datastore.c test/native/test_kvm_safety.c
+TEST_SOURCES = test/native/test_parsers.c test/native/test_datastore.c test/native/test_kvm_safety.c test/native/test_microstack_fixes.c
 TEST_SOURCES += microstack/ILibAsyncServerSocket.c microstack/ILibAsyncSocket.c microstack/ILibAsyncUDPSocket.c microstack/ILibParsers.c microstack/ILibMulticastSocket.c
 TEST_SOURCES += microstack/ILibRemoteLogging.c microstack/ILibWebClient.c microstack/ILibWebServer.c microstack/ILibCrypto.c
 TEST_SOURCES += microstack/ILibWebRTC.c microstack/ILibSimpleDataStore.c microstack/ILibProcessPipe.c microstack/ILibIPAddressMonitor.c
 TEST_SOURCES += microscript/ILibDuktape_CompressedStream.c meshcore/zlib/adler32.c meshcore/zlib/deflate.c meshcore/zlib/inffast.c meshcore/zlib/inflate.c meshcore/zlib/inftrees.c meshcore/zlib/trees.c meshcore/zlib/zutil.c
-TEST_CFLAGS = -std=gnu99 -D_POSIX -D_FILE_OFFSET_BITS=64 -DMICROSTACK_PROXY -DILIB_NATIVE_TESTS -fno-strict-aliasing $(INCDIRS) -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -ffunction-sections -fdata-sections -g -O1
+TEST_CFLAGS = -std=gnu99 -D_POSIX -D_FILE_OFFSET_BITS=64 -DMICROSTACK_PROXY -D_REMOTELOGGING -DILIB_NATIVE_TESTS -fno-strict-aliasing $(INCDIRS) -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -ffunction-sections -fdata-sections -g -O1
 TEST_LDFLAGS = -fsanitize=address,undefined -Wl,--gc-sections -Lopenssl/libstatic/linux/x86-64 -l:libssl.a -l:libcrypto.a -lpthread -lutil -lm -ldl -lrt
 
 .PHONY: test

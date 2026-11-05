@@ -214,6 +214,7 @@ void ILibRemoteLogging_printf(ILibRemoteLogging loggingModule, ILibRemoteLogging
 	int i;
 	char dest[4096];
 	int len;
+	int written;
 	ILibRemoteLogging_Module *obj = (ILibRemoteLogging_Module*)loggingModule;
 
 	va_list argptr;
@@ -234,9 +235,14 @@ void ILibRemoteLogging_printf(ILibRemoteLogging loggingModule, ILibRemoteLogging
 		len += 4; // Space for header (which isn't needed when forwarding)
 	}
 
-    va_start(argptr, format);
-    len += vsnprintf(dest+len, 4096 - len, format, argptr);
-    va_end(argptr);
+	if (len < 0 || len >= (int)sizeof(dest)) { return; } // Invalid prefix, no room to format
+	va_start(argptr, format);
+	written = vsnprintf(dest + len, sizeof(dest) - len, format, argptr);
+	va_end(argptr);
+	if (written < 0) { written = 0; }
+	else if (written > (int)sizeof(dest) - len - 1) { written = (int)sizeof(dest) - len - 1; } // Truncated: only bytes actually stored
+	len += written;
+	dest[len] = 0;
     
 	if (obj != NULL && obj->RawForwardSink != NULL)
 	{
@@ -365,7 +371,7 @@ int ILibRemoteLogging_Dispatch(ILibRemoteLogging loggingModule, char* data, int 
 
 	ILibRemoteLogging_Session *session = NULL;
 
-	if(dataLen == 0 || userContext == NULL)
+	if(data == NULL || dataLen < 4 || userContext == NULL)
 	{
 		return 1;
 	}
@@ -560,7 +566,7 @@ void ILibRemoteLogging_FileTransport_CommandSink(ILibRemoteLogging sender, ILibR
 			// This command applies to this type of ILibTransport
 			
 
-			if ((flags & ILibRemoteLogging_Command_Logger_Flags_ENABLE) == ILibRemoteLogging_Command_Logger_Flags_ENABLE)
+			if ((flags & ILibRemoteLogging_Command_Logger_Flags_ENABLE) == ILibRemoteLogging_Command_Logger_Flags_ENABLE && dataLen >= 1)
 			{
 				switch (data[0])
 				{

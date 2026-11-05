@@ -118,8 +118,9 @@ void ILibIPAddressMonitor_PostSelect(void* object, int slct, fd_set *readset, fd
 	_ILibIPAddressMonitor *obj = (_ILibIPAddressMonitor*)object;
 	if (FD_ISSET(obj->mSocket, readset) != 0)
 	{
-		while ((len = recv(obj->mSocket, nlh, sizeof(buffer), 0)) > 0)
+		while ((len = recv(obj->mSocket, buffer, sizeof(buffer), 0)) > 0)
 		{
+			nlh = (struct nlmsghdr *)buffer;
 			while ((NLMSG_OK(nlh, len)) && (nlh->nlmsg_type != NLMSG_DONE))
 			{
 				if (nlh->nlmsg_type == RTM_NEWADDR || nlh->nlmsg_type == RTM_DELADDR)
