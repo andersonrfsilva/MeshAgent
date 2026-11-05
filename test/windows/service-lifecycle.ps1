@@ -85,8 +85,9 @@ function Invoke-JavaScript([string]$script, [string]$label, [string]$binary = $A
 }
 function JavaScript-String([string]$value) { return ConvertTo-Json -InputObject $value -Compress }
 function Invoke-JavaScriptCase([string]$name) {
-    $script = 'process.chdir(' + (JavaScript-String $root) + ');require(' +
-        (JavaScript-String (Join-Path $PSScriptRoot 'service-lifecycle.test.js')) + ').run(' + (JavaScript-String $name) + ');'
+    $script = 'try{process.chdir(' + (JavaScript-String $root) + ');(function(){var exports={},module={exports:exports};eval(require("fs").readFileSync(' +
+        (JavaScript-String (Join-Path $PSScriptRoot 'service-lifecycle.test.js')) + ').toString());exports.run(' +
+        (JavaScript-String $name) + ');})();}catch(e){console.log(String(e.stack||e));process._exit(1);}'
     $output = Invoke-JavaScript $script $name
     Assert ($output -match ([regex]::Escape($name) + ' PASS')) "$name did not report PASS"
 }
