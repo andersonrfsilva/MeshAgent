@@ -298,7 +298,8 @@ char* ILibAsyncSocket_HandshakeString(ILibAsyncSocket_TLSHandshakeType val)
 #endif
 int ILibAsyncSocket_TLSDetect(ILibAsyncSocketModule *module, char* buffer, int offset, int endPointer)
 {
-	if (endPointer < 5) { return 0; }
+	// endPointer is the end index of the data, the handshake type is read at offset + 5, so six bytes are required
+	if (offset < 0 || endPointer < offset || endPointer - offset < 6) { return 0; }
 
 	ILibAsyncSocket_TLSPlainText_ContentType contentType = (ILibAsyncSocket_TLSPlainText_ContentType)buffer[offset+0];
 	unsigned char versionMajor = buffer[offset+1];

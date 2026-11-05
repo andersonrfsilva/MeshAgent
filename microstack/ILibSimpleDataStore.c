@@ -1001,6 +1001,12 @@ void ILibSimpleDataStore_Compact_EnumerateSink(ILibHashtable sender, void *Key1,
 		if (ILibSimpleDataStore_SeekPosition(root->dataFile, entry->valueOffset + totalBytesWritten, SEEK_SET) == 0)
 		{
 			valueLen = (int)fread(value, 1, bytesLeft > 4096 ? 4096 : bytesLeft, root->dataFile);
+			if (valueLen <= 0)
+			{
+				// Zero progress (EOF/truncated backing file, or read error), abort rather than spin
+				root->error = 1;
+				break;
+			}
 			bytesWritten = (int)fwrite(value, 1, valueLen, compacted);
 			if (bytesWritten != valueLen)
 			{
@@ -1120,6 +1126,13 @@ __EXPORT_TYPE int ILibSimpleDataStore_Compact(ILibSimpleDataStore dataStore)
 
 		// We then open the newly compacted data store
 		if ((root->dataFile = ILibSimpleDataStore_OpenFile(root->filePath)) != NULL) { root->fileSize = ILibSimpleDataStore_GetPosition(root->dataFile); } else { retVal = 1; }
+	}
+	else
+	{
+		// Compaction failed, keep the original data store and discard the partial temporary file
+		fclose(compacted);
+		remove(tmp);
+		retVal = 1;
 	}
 
 	free(tmp); // Free the temporary file name
