@@ -71,8 +71,9 @@ LONG wincrypto_openregistry(HKEY root, LPCWSTR path, HKEY *key)
 	}
 	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;KA;;;SY)(A;;KA;;;BA)", SDDL_REVISION_1, &descriptor, NULL))
 	{
+		status = GetLastError();
 		printf("Cannot construct machine configuration ACL; check Windows security policy\r\n");
-		return GetLastError();
+		return status;
 	}
 	attributes.lpSecurityDescriptor = descriptor;
 	status = RegCreateKeyExW(root, path, 0, NULL, 0, KEY_SET_VALUE | WRITE_DAC, &attributes, key, NULL);
