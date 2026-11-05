@@ -1,6 +1,8 @@
 # To built libturbojpeg.a
 #
-# Get the file "libjpeg-turbo-1.4.2.tar.gz", extract it. For Linux 64bit compile:
+# Get the file "libjpeg-turbo-1.5.2.tar.gz" (the older 1.4.2 named here before is stale), extract it.
+# The checked-in lib-jpeg-turbo/includes/jconfig.h declares version 1.5.2; that proves the header
+# only, not which release each prebuilt libturbojpeg.a archive was built from. For Linux 64bit compile:
 #   ./configure
 # For Linux 32bit compile
 #   ./configure --build=i686-pc-linux-gnu "CFLAGS=-m32" "CXXFLAGS=-m32" "LDFLAGS=-m32"
@@ -239,7 +241,7 @@ INCDIRS = -I. -Iopenssl/include -Imicrostack -Imicroscript -Imeshcore -Imeshcons
 # Compiler and linker flags
 CFLAGS ?= -std=gnu99 -g -Wall -D_POSIX -D_FILE_OFFSET_BITS=64 -DMICROSTACK_PROXY $(CWEBLOG) $(CWATCHDOG) -fno-strict-aliasing $(INCDIRS) -DDUK_USE_INTERRUPT_COUNTER
 LDFLAGS ?= -L. -lpthread -lutil -lm
-CEXTRA = -D_FORTIFY_SOURCE=2 -Wformat -Wformat-security -fstack-protector -fno-strict-aliasing
+CEXTRA = -fno-strict-aliasing
 LDEXTRA = 
 
 WatchDog = 120000
@@ -284,7 +286,7 @@ CC = $(PATH_AARCH64)bin/aarch64-linux-gcc
 STRIP = $(PATH_AARCH64)bin/aarch64-linux-strip
 INCDIRS += -I$(PATH_AARCH64)include
 endif
-CEXTRA = -D_FORTIFY_SOURCE=2 -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -Wformat -Wformat-security -fno-strict-aliasing
+CEXTRA = -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -fno-strict-aliasing
 KVM = 1
 LMS = 0
 endif
@@ -295,7 +297,7 @@ export PATH := $(PATH_AARCH64_CORTEXA53)bin:$(PATH_AARCH64_CORTEXA53)libexec/gcc
 export STAGING_DIR := $(PATH_AARCH64_CORTEXA53)
 CC = $(PATH_AARCH64_CORTEXA53)bin/aarch64-openwrt-linux-gcc
 STRIP = $(PATH_AARCH64_CORTEXA53)bin/aarch64-openwrt-linux-strip
-CEXTRA = -D_FORTIFY_SOURCE=2 -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -Wformat -Wformat-security -fno-strict-aliasing
+CEXTRA = -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -fno-strict-aliasing
 INCDIRS += -I$(PATH_AARCH64_CORTEXA53)include
 KVM = 0
 LMS = 0
@@ -308,7 +310,7 @@ export PATH := $(PATH_ARMADA370_HF)bin:$(PATH_ARMADA370_HF)libexec/gcc/arm-unkno
 export STAGING_DIR := $(PATH_ARMADA370_HF)
 CC = $(PATH_ARMADA370_HF)bin/arm-unknown-linux-gnueabi-gcc
 STRIP = $(PATH_ARMADA370_HF)bin/arm-unknown-linux-gnueabi-strip
-CEXTRA = -D_FORTIFY_SOURCE=2 -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -Wformat -Wformat-security -fno-strict-aliasing
+CEXTRA = -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -fno-strict-aliasing
 INCDIRS += -I$(PATH_AARCH64_CORTEXA53)include
 KVM = 0
 LMS = 0
@@ -355,7 +357,7 @@ ifeq ($(ARCHID),7)
 ARCHNAME = mips
 CC = $(PATH_MIPS)mipsel-linux-gcc
 STRIP = $(PATH_MIPS)mipsel-linux-strip
-CEXTRA = -D_FORTIFY_SOURCE=2 -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -Wformat -Wformat-security -fno-strict-aliasing -DILIBCHAIN_GLOBAL_LOCK
+CEXTRA = -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -fno-strict-aliasing -DILIBCHAIN_GLOBAL_LOCK
 CFLAGS += -DBADMATH 
 IPADDR_MONITOR_DISABLE = 1
 IFADDR_DISABLE = 1
@@ -371,7 +373,7 @@ export PATH := $(PATH_OPENWRT_X86_64)bin:$(PATH_OPENWRT_X86_64)libexec/gcc/x86_6
 export STAGING_DIR := $(PATH_OPENWRT_X86_64)
 CC = $(PATH_OPENWRT_X86_64)bin/x86_64-openwrt-linux-musl-gcc --sysroot=$(PATH_OPENWRT_X86_64)
 STRIP = $(PATH_OPENWRT_X86_64)bin/x86_64-openwrt-linux-musl-strip
-CEXTRA = -D_FORTIFY_SOURCE=2 -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -Wformat -Wformat-security -fno-strict-aliasing
+CEXTRA = -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -fno-strict-aliasing
 CFLAGS += -DBADMATH 
 INCDIRS += -I$(PATH_OPENWRT_X86_64)include
 KVM = 0
@@ -386,7 +388,7 @@ export PATH := $(PATH_MIPS24KC)bin:$(PATH_MIPS24KC)libexec/gcc/mips-openwrt-linu
 export STAGING_DIR := $(PATH_MIPS24KC)
 CC = $(PATH_MIPS24KC)bin/mips-openwrt-linux-musl-gcc --sysroot=$(PATH_MIPS24KC)
 STRIP = $(PATH_MIPS24KC)bin/mips-openwrt-linux-musl-strip
-CEXTRA = -D_FORTIFY_SOURCE=2 -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -Wformat -Wformat-security -fno-strict-aliasing
+CEXTRA = -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -fno-strict-aliasing
 CFLAGS += -DBADMATH 
 INCDIRS += -I$(PATH_MIPS24KC)include
 
@@ -401,7 +403,7 @@ export PATH := $(PATH_MIPSEL24KC)bin:$(PATH_MIPSEL24KC)libexec/gcc/mips-openwrt-
 export STAGING_DIR := $(PATH_MIPSEL24KC)
 CC = $(PATH_MIPSEL24KC)bin/mipsel-openwrt-linux-musl-gcc --sysroot=$(PATH_MIPSEL24KC)
 STRIP = $(PATH_MIPSEL24KC)bin/mipsel-openwrt-linux-musl-strip
-CEXTRA = -D_FORTIFY_SOURCE=2 -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -Wformat -Wformat-security -fno-strict-aliasing
+CEXTRA = -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -fno-strict-aliasing
 CFLAGS += -DBADMATH 
 INCDIRS += -I$(PATH_MIPSEL24KC)include
 
@@ -416,7 +418,7 @@ export PATH := $(PATH_OPENWRT_ARMVIRT32)bin:$(PATH_OPENWRT_ARMVIRT32)libexec/gcc
 export STAGING_DIR := $(PATH_OPENWRT_ARMVIRT32)
 CC = $(PATH_OPENWRT_ARMVIRT32)bin/arm-openwrt-linux-gcc --sysroot=$(PATH_OPENWRT_ARMVIRT32)
 STRIP = $(PATH_OPENWRT_ARMVIRT32)bin/arm-openwrt-linux-muslgnueabi-strip
-CEXTRA = -D_FORTIFY_SOURCE=2 -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -Wformat -Wformat-security -fno-strict-aliasing
+CEXTRA = -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -fno-strict-aliasing
 CFLAGS += -DBADMATH 
 INCDIRS += -I$(PATH_OPENWRT_ARMVIRT32)include
 
@@ -431,7 +433,7 @@ export PATH := $(PATH_RISCV64)bin:$(PATH_RISKV64)libexec/gcc/riscv64-unknown-lin
 export STAGING_DIR := $(PATH_RISCV64)
 CC = $(PATH_RISCV64)bin/riscv64-unknown-linux-musl-gcc
 STRIP = $(PATH_RISCV64)bin/riscv64-unknown-linux-musl-strip
-CEXTRA = -D_FORTIFY_SOURCE=2 -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -Wformat -Wformat-security -fno-strict-aliasing -mcpu=c906fdv -march=rv64imafdcv0p7xthead -mcmodel=medany -mabi=lp64d
+CEXTRA = -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -fno-strict-aliasing -mcpu=c906fdv -march=rv64imafdcv0p7xthead -mcmodel=medany -mabi=lp64d
 INCDIRS += -I$(PATH_RISCV64)include
 KVM = 0
 LMS = 0
@@ -456,7 +458,7 @@ CC = $(PATH_POGO)arm-none-linux-gnueabi-gcc
 STRIP = $(PATH_POGO)arm-none-linux-gnueabi-strip
 KVM = 0
 LMS = 0
-CEXTRA = -D_FORTIFY_SOURCE=2 -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -Wformat -Wformat-security -fno-strict-aliasing -DILIBCHAIN_GLOBAL_LOCK
+CEXTRA = -D_NOILIBSTACKDEBUG -D_NOFSWATCHER -fno-strict-aliasing -DILIBCHAIN_GLOBAL_LOCK
 endif
 
 # Official Linux POKY
@@ -467,7 +469,7 @@ STRIP = $(PATH_POKY)i586-poky-linux-uclibc-strip
 KVM = 0
 LMS = 0
 CFLAGS += -D_NOFSWATCHER
-CEXTRA = -D_FORTIFY_SOURCE=2 -Wformat -Wformat-security -fno-strict-aliasing
+CEXTRA = -fno-strict-aliasing
 endif
 
 # Official Linux POKY64
@@ -732,6 +734,22 @@ ifeq ($(MEMTRACK),1)
 CFLAGS += -DILIBMEMTRACK
 endif
 
+# Hardening flags are kept out of CEXTRA so architecture overrides cannot drop them.
+# Each flag is probed with the selected CC (and its CEXTRA target options) against
+# meshcore/dummy.c, so an old toolchain loses only the flags it really rejects.
+# Recursive makes receive the result on the command line and do not probe again.
+# PIE is deliberately not enabled: the vendored libturbojpeg.a/OpenSSL archives are not PIC
+# (R_X86_64_32S relocations), so the -no-pie probe below stays. See readme.md.
+# HARDEN_CFLAGS: compile flags (all targets). HARDEN_LDFLAGS: ELF final-link flags only,
+# empty on Mach-O. They never reach the shared library link or ADDITIONALFLAGS/SKIPFLAGS.
+ifeq ($(origin HARDEN_LDFLAGS),undefined)
+comma := ,
+hardencc = $(shell $(CC) $(CEXTRA) $(1) -c meshcore/dummy.c -o /dev/null > /dev/null 2>&1 && echo $(1))
+hardenld = $(shell $(CC) $(CEXTRA) $(2) $(1) meshcore/dummy.c -o /dev/null > /dev/null 2>&1 && echo $(1))
+HARDEN_CFLAGS := $(call hardencc,-fstack-protector) $(call hardencc,-D_FORTIFY_SOURCE=2) $(call hardencc,-Wformat -Wformat-security)
+HARDEN_LDFLAGS := $(call hardenld,-Wl$(comma)-z$(comma)relro$(comma)-z$(comma)now,) $(call hardenld,-Wl$(comma)-z$(comma)noexecstack,)
+endif
+
 GCCTEST := $(shell $(CC) meshcore/dummy.c -o /dev/null -no-pie > /dev/null 2>&1 ; echo $$? )
 ifeq ($(GCCTEST),0)
 LDFLAGS += -no-pie
@@ -750,9 +768,9 @@ all: $(EXENAME) $(LIBNAME)
 
 $(EXENAME): $(OBJECTS)
 ifeq ($(SKIPFLAGS), 1)
-	$(V)$(CC) $^ $(LDFLAGS) -lrt -o $@
+	$(V)$(CC) $^ $(LDFLAGS) $(HARDEN_LDFLAGS) -lrt -o $@
 else
-	$(V)$(CC) $^ $(LDFLAGS) $(ADDITIONALFLAGS) -o $@
+	$(V)$(CC) $^ $(LDFLAGS) $(HARDEN_LDFLAGS) $(ADDITIONALFLAGS) -o $@
 endif
 sign:
 	strip ./$(EXENAME)
@@ -851,25 +869,25 @@ $(LIBNAME): $(OBJECTS) $(SOURCES)
 
 # Compile on Raspberry Pi 2/3 with KVM
 pi:
-	$(MAKE) EXENAME="meshagent_pi" CFLAGS="-std=gnu99 -g -Wall -D_POSIX -D_FILE_OFFSET_BITS=64 -DMICROSTACK_PROXY -DMICROSTACK_TLS_DETECT -D_LINKVM $(CWEBLOG) $(CWATCHDOG) -fno-strict-aliasing $(INCDIRS) -DMESH_AGENTID=25 -D_NOFSWATCHER -D_NOHECI" ADDITIONALSOURCES="$(LINUXKVMSOURCES)" LDFLAGS="-Lopenssl/libstatic/linux/pi -lrt $(LINUXSSL) $(LINUXFLAGS) $(LDFLAGS) $(LDEXTRA) $(DRMLIBS) -ldl"
+	$(MAKE) EXENAME="meshagent_pi" CFLAGS="-std=gnu99 -g -Wall -D_POSIX -D_FILE_OFFSET_BITS=64 -DMICROSTACK_PROXY -DMICROSTACK_TLS_DETECT -D_LINKVM $(CWEBLOG) $(CWATCHDOG) -fno-strict-aliasing $(INCDIRS) -DMESH_AGENTID=25 -D_NOFSWATCHER -D_NOHECI $(HARDEN_CFLAGS)" HARDEN_LDFLAGS="$(HARDEN_LDFLAGS)" ADDITIONALSOURCES="$(LINUXKVMSOURCES)" LDFLAGS="-Lopenssl/libstatic/linux/pi -lrt $(LINUXSSL) $(LINUXFLAGS) $(LDFLAGS) $(LDEXTRA) $(DRMLIBS) -ldl"
 	strip meshagent_pi
 
 linux:
-	$(MAKE) EXENAME="$(EXENAME)_$(ARCHNAME)$(EXENAME2)" AID="$(ARCHID)" ADDITIONALSOURCES="$(LINUXKVMSOURCES)" ADDITIONALFLAGS="-lrt -z noexecstack -z relro -z now $(DRMLIBS)" CFLAGS="-DJPEGMAXBUF=$(KVMMaxTile) -DMESH_AGENTID=$(ARCHID) $(CFLAGS) $(CEXTRA)" LDFLAGS="$(LINUXSSL) $(LINUXFLAGS) $(LDFLAGS) $(LDEXTRA) -ldl"
+	$(MAKE) EXENAME="$(EXENAME)_$(ARCHNAME)$(EXENAME2)" AID="$(ARCHID)" ADDITIONALSOURCES="$(LINUXKVMSOURCES)" ADDITIONALFLAGS="-lrt $(DRMLIBS)" HARDEN_LDFLAGS="$(HARDEN_LDFLAGS)" CFLAGS="-DJPEGMAXBUF=$(KVMMaxTile) -DMESH_AGENTID=$(ARCHID) $(CFLAGS) $(CEXTRA) $(HARDEN_CFLAGS)" LDFLAGS="$(LINUXSSL) $(LINUXFLAGS) $(LDFLAGS) $(LDEXTRA) -ldl"
 	$(SYMBOLCP)
 	$(STRIP)
 
 macos:
-	$(MAKE) $(MAKEFILE) EXENAME="$(EXENAME)_$(ARCHNAME)" ADDITIONALSOURCES="$(MACOSKVMSOURCES)" CFLAGS="$(MACOSARCH) -std=gnu99 -Wall -DJPEGMAXBUF=$(KVMMaxTile) -DMESH_AGENTID=$(ARCHID) -D_POSIX -D_NOILIBSTACKDEBUG -D_NOHECI -DMICROSTACK_PROXY -D__APPLE__ $(CWEBLOG) -fno-strict-aliasing $(INCDIRS) $(CFLAGS) $(CEXTRA)" LDFLAGS="$(MACSSL) $(MACOSFLAGS) -L. -lpthread -ldl -lz -lutil -framework IOKit -framework ApplicationServices -framework SystemConfiguration -framework CoreServices -framework CoreGraphics -framework CoreFoundation -framework Security -fconstant-cfstrings $(LDFLAGS) $(LDEXTRA)"
+	$(MAKE) $(MAKEFILE) EXENAME="$(EXENAME)_$(ARCHNAME)" ADDITIONALSOURCES="$(MACOSKVMSOURCES)" CFLAGS="$(MACOSARCH) -std=gnu99 -Wall -DJPEGMAXBUF=$(KVMMaxTile) -DMESH_AGENTID=$(ARCHID) -D_POSIX -D_NOILIBSTACKDEBUG -D_NOHECI -DMICROSTACK_PROXY -D__APPLE__ $(CWEBLOG) -fno-strict-aliasing $(INCDIRS) $(CFLAGS) $(CEXTRA) $(HARDEN_CFLAGS)" HARDEN_LDFLAGS= LDFLAGS="$(MACSSL) $(MACOSFLAGS) -L. -lpthread -ldl -lz -lutil -framework IOKit -framework ApplicationServices -framework SystemConfiguration -framework CoreServices -framework CoreGraphics -framework CoreFoundation -framework Security -fconstant-cfstrings $(LDFLAGS) $(LDEXTRA)"
 	$(SYMBOLCP)
 	$(STRIP)
 
 freebsd:
-	$(MAKE) EXENAME="$(EXENAME)_$(ARCHNAME)$(EXENAME2)" ADDITIONALSOURCES="$(LINUXKVMSOURCES)"  AID="$(ARCHID)" CFLAGS="-std=gnu99 -Wall -DJPEGMAXBUF=$(KVMMaxTile) -DMESH_AGENTID=$(ARCHID) -D_POSIX -D_FREEBSD -D_NOHECI -D_NOILIBSTACKDEBUG -DMICROSTACK_PROXY -fno-strict-aliasing $(INCDIRS) $(CFLAGS) $(CEXTRA)" LDFLAGS="$(BSDSSL) $(BSDFLAGS) -L. -lpthread -ldl -lz $(filter-out -lutil,$(LDFLAGS)) $(LDEXTRA)"
+	$(MAKE) EXENAME="$(EXENAME)_$(ARCHNAME)$(EXENAME2)" ADDITIONALSOURCES="$(LINUXKVMSOURCES)"  AID="$(ARCHID)" CFLAGS="-std=gnu99 -Wall -DJPEGMAXBUF=$(KVMMaxTile) -DMESH_AGENTID=$(ARCHID) -D_POSIX -D_FREEBSD -D_NOHECI -D_NOILIBSTACKDEBUG -DMICROSTACK_PROXY -fno-strict-aliasing $(INCDIRS) $(CFLAGS) $(CEXTRA) $(HARDEN_CFLAGS)" HARDEN_LDFLAGS="$(HARDEN_LDFLAGS)" LDFLAGS="$(BSDSSL) $(BSDFLAGS) -L. -lpthread -ldl -lz $(filter-out -lutil,$(LDFLAGS)) $(LDEXTRA)"
 	$(SYMBOLCP)
 	$(STRIP)
 
 openbsd:
-	$(MAKE) EXENAME="$(EXENAME)_$(ARCHNAME)$(EXENAME2)" ADDITIONALSOURCES="$(LINUXKVMSOURCES)"  AID="$(ARCHID)" CFLAGS="-std=gnu99 -Wall -DJPEGMAXBUF=$(KVMMaxTile) -DMESH_AGENTID=$(ARCHID) -D_POSIX -D_FREEBSD -D_OPENBSD -D_NOHECI -D_NOILIBSTACKDEBUG -DMICROSTACK_PROXY -fno-strict-aliasing $(INCDIRS) $(CFLAGS) $(CEXTRA)" LDFLAGS="$(BSDSSL) $(BSDFLAGS) -L. -lpthread -lz $(filter-out -lutil,$(LDFLAGS)) $(LDEXTRA)"
+	$(MAKE) EXENAME="$(EXENAME)_$(ARCHNAME)$(EXENAME2)" ADDITIONALSOURCES="$(LINUXKVMSOURCES)"  AID="$(ARCHID)" CFLAGS="-std=gnu99 -Wall -DJPEGMAXBUF=$(KVMMaxTile) -DMESH_AGENTID=$(ARCHID) -D_POSIX -D_FREEBSD -D_OPENBSD -D_NOHECI -D_NOILIBSTACKDEBUG -DMICROSTACK_PROXY -fno-strict-aliasing $(INCDIRS) $(CFLAGS) $(CEXTRA) $(HARDEN_CFLAGS)" HARDEN_LDFLAGS="$(HARDEN_LDFLAGS)" LDFLAGS="$(BSDSSL) $(BSDFLAGS) -L. -lpthread -lz $(filter-out -lutil,$(LDFLAGS)) $(LDEXTRA)"
 	$(SYMBOLCP)
 	$(STRIP)
