@@ -71,6 +71,7 @@ void WebClient_TrackUnLock(const char* MethodName, int Occurance, void *data)
 #endif
 
 
+#include <limits.h>
 #include "ILibParsers.h"
 #include "ILibWebClient.h"
 #include "ILibWebServer.h"
@@ -874,6 +875,32 @@ void ILibWebClient_ResetUserObjects(ILibWebClient_StateObject webstate, void *us
 	}
 }
 
+//
+// Parses a chunk length token: one or more hex digits, no sign or whitespace, value <= INT_MAX.
+// Returns 0 on success, nonzero if malformed
+//
+static int ILibWebClient_ParseChunkLength(const char *token, int tokenLen, int *value)
+{
+	int i, digit;
+	long long result = 0;
+
+	if (token == NULL || tokenLen <= 0) { return 1; }
+	for (i = 0; i < tokenLen; ++i)
+	{
+		if (token[i] >= '0' && token[i] <= '9') { digit = token[i] - '0'; }
+		else if (token[i] >= 'a' && token[i] <= 'f') { digit = token[i] - 'a' + 10; }
+		else if (token[i] >= 'A' && token[i] <= 'F') { digit = token[i] - 'A' + 10; }
+		else { return 1; }
+		result = (result << 4) | digit;
+		if (result > INT_MAX) { return 1; }
+	}
+	*value = (int)result;
+	return 0;
+}
+#ifdef ILIB_NATIVE_TESTS
+int ILibWebClient_ParseChunkLength_Test(const char *token, int tokenLen, int *value) { return ILibWebClient_ParseChunkLength(token, tokenLen, value); }
+#endif
+
 //{{{ REMOVE_THIS_FOR_HTTP/1.0_ONLY_SUPPORT--> }}}
 //
 // Internal method called to decode chunked transfers
@@ -885,9 +912,10 @@ void ILibWebClient_ResetUserObjects(ILibWebClient_StateObject webstate, void *us
 // <param name="endPointer">The length of the buffer</param>
 void ILibWebClient_ProcessChunk(ILibAsyncSocket_SocketModule socketModule, struct ILibWebClientDataObject *wcdo, char *buffer, int *p_beginPointer, int endPointer)
 {
-	char *hex, *tmp;
+	char *tmp;
 	int i;
-	struct parser_result *pr;
+	int tokenLen;
+	int chunkLen;
 	struct ILibWebRequest *wr;
 	int bp;
 	int resize;
@@ -936,12 +964,19 @@ void ILibWebClient_ProcessChunk(ILibAsyncSocket_SocketModule socketModule, struc
 					// The chunk header is terminated with a CRLF. The part before the ';'
 					// is the hex number representing the length of the chunk
 					//
-					pr = ILibParseString(buffer,0,i-2,";",1);
-					pr->FirstResult->data[pr->FirstResult->datalength] = '\0';
-					wcdo->chunk->bytesLeft  = (int)strtol(pr->FirstResult->data,&hex,16);
+					for (tokenLen = 0; tokenLen < i - 2 && buffer[tokenLen] != ';'; ++tokenLen) {}
+					if (ILibWebClient_ParseChunkLength(buffer, tokenLen, &chunkLen) != 0)
+					{
+						//
+						// Malformed chunk length. Never treat it as the final chunk, drop the connection
+						//
+						*p_beginPointer = endPointer;
+						if (socketModule != NULL) { ILibAsyncSocket_Disconnect(socketModule); }
+						return;
+					}
+					wcdo->chunk->bytesLeft = chunkLen;
 					*p_beginPointer = i;
 					wcdo->chunk->Flag=wcdo->chunk->bytesLeft==0?FOOTERCHUNK:DATACHUNK;
-					ILibDestructParserResults(pr);
 					break;
 				}
 			}

@@ -197,14 +197,15 @@ limitations under the License.
     try { s = require('service-manager').manager.getService(serviceName); } catch (e) { }
 
     var connectArgs = [process.execPath.split('/').pop(), '--no-embedded=1', '--disableUpdate=1'];
-    connectArgs.push('--MeshName="' + msh.MeshName + '"');
-    connectArgs.push('--MeshType="' + msh.MeshType + '"');
-    connectArgs.push('--MeshID="' + msh.MeshID + '"');
-    connectArgs.push('--ServerID="' + msh.ServerID + '"');
-    connectArgs.push('--MeshServer="' + msh.MeshServer + '"');
-    connectArgs.push('--AgentCapabilities="0x00000020"');
-    if (msh.displayName) { connectArgs.push('--displayName="' + msh.displayName + '"'); }
-    if (msh.agentName) { connectArgs.push('--agentName="' + msh.agentName + '"'); }
+    var argumentQuote = process.platform == 'win32' ? '' : '"';
+    connectArgs.push('--MeshName=' + argumentQuote + msh.MeshName + argumentQuote);
+    connectArgs.push('--MeshType=' + argumentQuote + msh.MeshType + argumentQuote);
+    connectArgs.push('--MeshID=' + argumentQuote + msh.MeshID + argumentQuote);
+    connectArgs.push('--ServerID=' + argumentQuote + msh.ServerID + argumentQuote);
+    connectArgs.push('--MeshServer=' + argumentQuote + msh.MeshServer + argumentQuote);
+    connectArgs.push('--AgentCapabilities=' + argumentQuote + '0x00000020' + argumentQuote);
+    if (msh.displayName) { connectArgs.push('--displayName=' + argumentQuote + msh.displayName + argumentQuote); }
+    if (msh.agentName) { connectArgs.push('--agentName=' + argumentQuote + msh.agentName + argumentQuote); }
 
     function _install(parms)
     {
@@ -218,9 +219,9 @@ limitations under the License.
         mstr.end();
 
         if (parms == null) { parms = []; }
-        if (msh.companyName) { parms.unshift('--companyName="' + msh.companyName + '"'); }
-        if (msh.displayName) { parms.unshift('--displayName="' + msh.displayName + '"'); }
-        if (msh.meshServiceName) { parms.unshift('--meshServiceName="' + msh.meshServiceName + '"'); }
+        if (msh.companyName) { parms.unshift('--companyName=' + argumentQuote + msh.companyName + argumentQuote); }
+        if (msh.displayName) { parms.unshift('--displayName=' + argumentQuote + msh.displayName + argumentQuote); }
+        if (msh.meshServiceName) { parms.unshift('--meshServiceName=' + argumentQuote + msh.meshServiceName + argumentQuote); }
         parms.unshift('--copy-msh=1');
         parms.unshift('--no-embedded=1');
         parms.unshift('-fullinstall');
@@ -235,7 +236,7 @@ limitations under the License.
     function _uninstall()
     {
         global._child = require('child_process').execFile(process.execPath,
-                [process.execPath.split('/').pop(), '-fulluninstall', '--no-embedded=1', '--meshServiceName="' + serviceName + '"']);
+                [process.execPath.split('/').pop(), '-fulluninstall', '--no-embedded=1', '--meshServiceName=' + argumentQuote + serviceName + argumentQuote]);
 
         global._child.stdout.on('data', function (c) { process.stdout.write(c.toString()); });
         global._child.stderr.on('data', function (c) { process.stdout.write(c.toString()); });

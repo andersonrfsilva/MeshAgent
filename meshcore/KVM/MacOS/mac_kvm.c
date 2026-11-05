@@ -16,6 +16,7 @@ limitations under the License.
 
 #include "mac_kvm.h"
 #include "../../meshdefines.h"
+#include "../kvm_input_bounds.h"
 #include "../../meshinfo.h"
 #include "../../../microstack/ILibParsers.h"
 #include "../../../microstack/ILibAsyncSocket.h"
@@ -357,17 +358,15 @@ int kvm_init()
 
 int kvm_server_inputdata(char* block, int blocklen)
 {
-	unsigned short type, size;
+	unsigned short type;
+	int size;
 	//CheckDesktopSwitch(0);
-	
+
 	//senddebug(100+blocklen);
 
-	// Decode the block header
-	if (blocklen < 4) return 0;
-	type = ntohs(((unsigned short*)(block))[0]);
-	size = ntohs(((unsigned short*)(block))[1]);
-
-	if (size > blocklen) return 0;
+	// Validate the frame before any side effect or payload read
+	if (!kvm_input_frame(block, blocklen, &type, &size)) { return size; }
+	if (!kvm_input_payload_ok(type, size, block)) { return size; }
 
 	switch (type)
 	{
@@ -412,10 +411,10 @@ int kvm_server_inputdata(char* block, int blocklen)
 		}
 		case MNG_KVM_REFRESH: // Refresh
 		{
-			kvm_send_resolution();
-
 			int row, col;
 			if (size != 4) break;
+			kvm_send_resolution();
+
 			if (g_tileInfo == NULL) {
 				if ((g_tileInfo = (struct tileInfo_t **) malloc(TILE_HEIGHT_COUNT * sizeof(struct tileInfo_t *))) == NULL) ILIBCRITICALEXIT(254);
 				for (row = 0; row < TILE_HEIGHT_COUNT; row++) {
@@ -505,7 +504,7 @@ void* kvm_mainloopinput(void* param)
 	int ptr = 0;
 	int ptr2 = 0;
 	int len = 0;
-	char* pchRequest2[30000];
+	char pchRequest2[30000];
 	int cbBytesRead = 0;
 
 	if (KVM_AGENT_FD == -1)
@@ -517,8 +516,15 @@ void* kvm_mainloopinput(void* param)
 
 	while (!g_shutdown)
 	{
+		int room = kvm_input_room(pchRequest2, len, (int)sizeof(pchRequest2));
+		if (room <= 0)
+		{
+			// Pending frame cannot complete within the buffer; end this input session.
+			if (KVM_AGENT_FD == -1) { g_shutdown = 1; } else { g_resetipc = 1; }
+			break;
+		}
 		KvmDebugLog("About to read from IPC Socket\n");
-		cbBytesRead = read(KVM_AGENT_FD == -1 ? STDIN_FILENO: KVM_AGENT_FD, pchRequest2 + len, 30000 - len);
+		cbBytesRead = read(KVM_AGENT_FD == -1 ? STDIN_FILENO: KVM_AGENT_FD, pchRequest2 + len, room);
 		KvmDebugLog("Read %d bytes from IPC Socket\n", cbBytesRead);
 
 		if (cbBytesRead == -1 || cbBytesRead == 0) 
@@ -538,11 +544,11 @@ void* kvm_mainloopinput(void* param)
 		ptr2 = 0;
 		
 		KvmDebugLog("enter while\n");
-		while ((ptr2 = kvm_server_inputdata((char*)pchRequest2 + ptr, cbBytesRead - ptr)) != 0) { ptr += ptr2; }
+		while ((ptr2 = kvm_server_inputdata((char*)pchRequest2 + ptr, len - ptr)) != 0) { ptr += ptr2; }
 		KvmDebugLog("exited while\n");
 
-		if (ptr == len) { len = 0; ptr = 0; }
-		// TODO: else move the reminder.
+		len = kvm_input_compact(pchRequest2, len, ptr);
+		ptr = 0;
 	}
 
 	return 0;

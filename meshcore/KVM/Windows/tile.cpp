@@ -68,6 +68,7 @@ ULONG_PTR gdiplusToken;
 HDC hDesktopDC;
 HDC hCaptureDC;
 HBITMAP hCapturedBitmap;
+static HGDIOBJ hOriginalBitmap = NULL; // Stock bitmap that came with hCaptureDC; borrowed, never deleted
 //HDC hdc;
 CLSID encoderClsid;
 ULONG encCompression = 50; // Image compression
@@ -487,14 +488,24 @@ int get_desktop_buffer(void **buffer, long long *bufferSize, long* mouseMove)
 
 	if (hDesktopDC) ReleaseDC(NULL, hDesktopDC);
 	if ((hDesktopDC = GetDC(NULL)) == NULL) { KVMDEBUG("GetDC(NULL) returned NULL", 0); return 1; } // We need to do this incase the current desktop changes.
-	if (hCapturedBitmap) DeleteObject(hCapturedBitmap);	
-	if ((hCapturedBitmap = CreateCompatibleBitmap(hDesktopDC, adjust_screen_size(SCALED_WIDTH), adjust_screen_size(SCALED_HEIGHT))) == NULL)
+	if (hCapturedBitmap != NULL)
+	{
+		// Release the DC's hold on the old bitmap before deleting it.
+		if (hCaptureDC == NULL || hOriginalBitmap == NULL || SelectObject(hCaptureDC, hOriginalBitmap) == NULL) { KVMDEBUG("SelectObject() restore failed", 0); return(1); }
+		DeleteObject(hCapturedBitmap);
+		hCapturedBitmap = NULL;
+	}
+	HBITMAP hNewBitmap = CreateCompatibleBitmap(hDesktopDC, adjust_screen_size(SCALED_WIDTH), adjust_screen_size(SCALED_HEIGHT));
+	if (hNewBitmap == NULL)
 	{
 		KVMDEBUG("CreateCompatibleBitmap() returned NULL", 0);
 		return 1;
 	}
-	
-	if (SelectObject(hCaptureDC, hCapturedBitmap) == NULL) { KVMDEBUG("SelectObject() failed", 0); return(1); }
+
+	HGDIOBJ hPrevious = SelectObject(hCaptureDC, hNewBitmap);
+	if (hPrevious == NULL) { KVMDEBUG("SelectObject() failed", 0); DeleteObject(hNewBitmap); return(1); }
+	hCapturedBitmap = hNewBitmap;
+	if (hOriginalBitmap == NULL) { hOriginalBitmap = hPrevious; } // Only the first selection returns the DC's original bitmap.
 	if (SCALING_FACTOR == 1024)
 	{
 		if (BitBlt(hCaptureDC, 0, 0, adjust_screen_size(SCREEN_WIDTH), adjust_screen_size(SCREEN_HEIGHT), hDesktopDC, SCREEN_X, SCREEN_Y, SRCCOPY) == FALSE)
@@ -606,7 +617,12 @@ short initialize_gdiplus()
 	if ((hDesktopDC = GetDC(NULL)) == NULL) { KVMDEBUG("GetDC() failed", 0); return 0; }
 	if ((hCaptureDC = CreateCompatibleDC(hDesktopDC)) == NULL) { KVMDEBUG("CreateCompatibleDC() failed", 0); return 0; }
 	if ((hCapturedBitmap = CreateCompatibleBitmap(hDesktopDC, SCALED_WIDTH, SCALED_HEIGHT)) == NULL) { KVMDEBUG("CreateCompatibleBitmap() failed", 0); return 0; }
-	if (SelectObject(hCaptureDC, hCapturedBitmap) == NULL) { KVMDEBUG("SelectObject() failed", 0); }
+	if ((hOriginalBitmap = SelectObject(hCaptureDC, hCapturedBitmap)) == NULL)
+	{
+		KVMDEBUG("SelectObject() failed", 0);
+		DeleteObject(hCapturedBitmap); // Never selected, so the DC does not own it.
+		hCapturedBitmap = NULL;
+	}
 	
 	// Find encoder and setup encoder parameters
 	GetEncoderClsid(L"image/jpeg", &encoderClsid);
@@ -625,8 +641,11 @@ void teardown_gdiplus()
 	tilebuffersize = 0;
 	tilebuffer = NULL;
 	GdiplusShutdown(gdiplusToken);
-	DeleteDC(hCaptureDC);
-	DeleteObject(hCapturedBitmap);
+	// A bitmap selected into a DC cannot be deleted: restore the original first.
+	if (hCaptureDC != NULL && hOriginalBitmap != NULL) { SelectObject(hCaptureDC, hOriginalBitmap); }
+	hOriginalBitmap = NULL;
+	if (hCapturedBitmap != NULL) { DeleteObject(hCapturedBitmap); hCapturedBitmap = NULL; }
+	if (hCaptureDC != NULL) { DeleteDC(hCaptureDC); hCaptureDC = NULL; }
 	if (hDesktopDC) ReleaseDC(NULL, hDesktopDC);
 	hDesktopDC = NULL;
 }

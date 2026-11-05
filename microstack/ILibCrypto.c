@@ -985,17 +985,22 @@ int __fastcall util_from_cer(char* data, int datalen, struct util_cert* cert)
 
 int __fastcall util_from_pkcs7b_string(char *data, int datalen, char *out, int outLen)
 {
-	BIO* bio = BIO_new_mem_buf((void*)data, datalen);
-	BIO* bio_out = BIO_new(BIO_s_mem());
-	BUF_MEM *outBuffer;
+	BIO* bio = NULL;
+	BIO* bio_out = NULL;
+	BUF_MEM *outBuffer = NULL;
 	int retVal = 0, i = 0;
 	PKCS7 *p7 = NULL;
 	STACK_OF(X509) *certs = NULL;
 	STACK_OF(X509_ALGOR) *md_algs = NULL;
 	STACK_OF(PKCS7_SIGNER_INFO) *sinfo = NULL;
 
+	if (data == NULL || datalen <= 0) { return(0); }
+	if ((bio = BIO_new_mem_buf((void*)data, datalen)) == NULL) { goto cleanup; }
+	if ((bio_out = BIO_new(BIO_s_mem())) == NULL) { goto cleanup; }
+
 	BIO_get_mem_ptr(bio_out, &outBuffer);
 	p7 = d2i_PKCS7_bio(bio, NULL);
+	if (p7 == NULL || !PKCS7_type_is_signed(p7) || p7->d.sign == NULL) { goto cleanup; }
 
 	md_algs = p7->d.sign->md_algs;
 	sinfo = p7->d.sign->signer_info;
@@ -1017,7 +1022,9 @@ int __fastcall util_from_pkcs7b_string(char *data, int datalen, char *out, int o
 		PEM_write_bio_X509(bio_out, sk_X509_value(certs, i));
 	}
 	
-	if (outLen >= (int)outBuffer->length)
+	// Payload plus NUL terminator must be representable as an int
+	if (outBuffer->length >= (size_t)INT_MAX) { goto cleanup; }
+	if (out != NULL && outLen > 0 && (size_t)outLen > outBuffer->length)
 	{
 		memcpy_s(out, outLen, outBuffer->data, outBuffer->length);
 		out[outBuffer->length] = 0;
@@ -1027,8 +1034,10 @@ int __fastcall util_from_pkcs7b_string(char *data, int datalen, char *out, int o
 		retVal = (int)(outBuffer->length) + 1;
 	}
 
-	BIO_free(bio);
-	BIO_free(bio_out);
+cleanup:
+	if (p7 != NULL) { PKCS7_free(p7); }
+	if (bio != NULL) { BIO_free(bio); }
+	if (bio_out != NULL) { BIO_free(bio_out); }
 
 	return(retVal);
 }
@@ -1449,17 +1458,22 @@ error:
 int __fastcall util_rsaencrypt(X509 *cert, char* data, int datalen, char** encdata)
 {
 	int len;
+	int rsaSize;
 	RSA *rsa;
 	EVP_PKEY *pkey;
 
 	pkey = X509_get_pubkey(cert);
+	if (pkey == NULL) { return 0; }
 	rsa = EVP_PKEY_get1_RSA(pkey);
-	if (datalen > RSA_size(rsa)) { EVP_PKEY_free(pkey); RSA_free(rsa); return 0; }
-	*encdata = (char*)malloc(RSA_size(rsa));
+	if (rsa == NULL) { EVP_PKEY_free(pkey); return 0; }
+	rsaSize = RSA_size(rsa);
+	if (datalen > rsaSize) { EVP_PKEY_free(pkey); RSA_free(rsa); return 0; }
+	*encdata = (char*)malloc(rsaSize);
+	if (*encdata == NULL) { EVP_PKEY_free(pkey); RSA_free(rsa); return 0; }
 	len = RSA_public_encrypt(datalen, (const unsigned char*)data, (unsigned char*)*encdata, rsa, RSA_PKCS1_OAEP_PADDING);
 	EVP_PKEY_free(pkey);
 	RSA_free(rsa);
-	if (len == RSA_size(rsa)) return len;
+	if (len == rsaSize) return len;
 	free(*encdata);
 	*encdata = NULL;
 	return 0;

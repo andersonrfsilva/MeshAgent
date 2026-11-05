@@ -530,7 +530,32 @@ void ILibAsyncServerSocket_ResumeListeningSink(void *chain, void* user)
 	getsockname(m->ListenSocket, (struct sockaddr*)&localAddress, (socklen_t*)&receivingAddressLength);
 #endif
 	if (localAddress.sin6_family == AF_INET6) m->portNumber = ntohs(localAddress.sin6_port); else m->portNumber = ntohs(((struct sockaddr_in*)&localAddress)->sin_port);
-	m->listening = 0;
+
+	// Non-block mode, so we can play nice and share the thread (same as initial creation)
+#ifdef WIN32
+	{
+		u_long nbflags = 1;
+		ioctlsocket(m->ListenSocket, FIONBIO, (u_long *)(&nbflags));
+	}
+#elif _POSIX
+	{
+		int nbflags = fcntl(m->ListenSocket, F_GETFL, 0);
+		fcntl(m->ListenSocket, F_SETFL, O_NONBLOCK | nbflags);
+	}
+#endif
+
+	if (listen(m->ListenSocket, 4) != 0)
+	{
+#ifdef WIN32
+		closesocket(m->ListenSocket);
+#else
+		close(m->ListenSocket);
+#endif
+		m->ListenSocket = (SOCKET)~0;
+		m->listening = 0;
+		return;
+	}
+	m->listening = 1;
 }
 void ILibAsyncServerSocket_StopListeningSink(void *chain, void* user)
 {

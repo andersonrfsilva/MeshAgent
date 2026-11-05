@@ -316,31 +316,35 @@ duk_ret_t ILibDuktape_DGram_send(duk_context *ctx)
 	duk_size_t bufferLen;
 	char *buffer = Duktape_GetBuffer(ctx, 0, &bufferLen);
 	int offset = 0;
+	int sendLen = bufferLen > (duk_size_t)INT_MAX ? -1 : (int)bufferLen;
 	unsigned short port = 0;
 	int i;
 	struct sockaddr_in6 local;
 	local.sin6_family = AF_UNSPEC;
 	void *onSendOk = NULL;
 
+	int firstArg = 2;
+
 	if (nargs >= 4 && duk_is_number(ctx, 1) && duk_is_number(ctx, 2))
 	{
 		offset = duk_require_int(ctx, 1);
-		bufferLen = (duk_size_t)duk_require_int(ctx, 2);
+		sendLen = duk_require_int(ctx, 2);
 		port = (unsigned short)duk_require_int(ctx, 3);
-		for (i = 4; i < nargs; ++i)
-		{
-			if (duk_is_string(ctx, i)) { ILibResolveEx((char*)duk_require_string(ctx, i), port, &local); }
-			if (duk_is_function(ctx, i)) { onSendOk = duk_require_heapptr(ctx, i); }
-		}
+		firstArg = 4;
 	}
 	else
 	{
 		port = (unsigned short)duk_require_int(ctx, 1);
-		for (i = 2; i < nargs; ++i)
-		{
-			if (duk_is_string(ctx, i)) { ILibResolveEx((char*)duk_require_string(ctx, i), port, &local); }
-			if (duk_is_function(ctx, i)) { onSendOk = duk_require_heapptr(ctx, i); }
-		}
+	}
+
+	// Validate the span before resolving the destination or sending anything
+	if (offset < 0 || (duk_size_t)offset > bufferLen) { return(ILibDuktape_Error(ctx, "net.dgram.send(): Invalid offset")); }
+	if (sendLen < 0 || (duk_size_t)sendLen > bufferLen - (duk_size_t)offset) { return(ILibDuktape_Error(ctx, "net.dgram.send(): Invalid length")); }
+
+	for (i = firstArg; i < nargs; ++i)
+	{
+		if (duk_is_string(ctx, i)) { ILibResolveEx((char*)duk_require_string(ctx, i), port, &local); }
+		if (duk_is_function(ctx, i)) { onSendOk = duk_require_heapptr(ctx, i); }
 	}
 
 	if (local.sin6_family == AF_UNSPEC)
@@ -356,7 +360,7 @@ duk_ret_t ILibDuktape_DGram_send(duk_context *ctx)
 		}
 	}
 
-	switch (ILibAsyncUDPSocket_SendTo(ptrs->mSocket, (struct sockaddr*)&local, buffer + offset, (int)bufferLen, ILibAsyncSocket_MemoryOwnership_USER))
+	switch (ILibAsyncUDPSocket_SendTo(ptrs->mSocket, (struct sockaddr*)&local, buffer + offset, sendLen, ILibAsyncSocket_MemoryOwnership_USER))
 	{
 		case ILibAsyncSocket_ALL_DATA_SENT:
 			if (onSendOk != NULL)
@@ -465,7 +469,7 @@ duk_ret_t ILibDuktape_DGram_createSocket(duk_context *ctx)
 	ILibDuktape_DGRAM_Config config = ILibDuktape_DGRAM_Config_NONE;
 	ILibDuktape_DGRAM_DATA *ptrs;
 	void *chain;
-	char *typ = duk_is_string(ctx, 0) ? (char*)duk_require_string : Duktape_GetStringPropertyValue(ctx, 0, "type", "udp4");
+	char *typ = duk_is_string(ctx, 0) ? (char*)duk_require_string(ctx, 0) : Duktape_GetStringPropertyValue(ctx, 0, "type", "udp4");
 	void *dgram;
 
 	duk_push_this(ctx);													// [dgram]

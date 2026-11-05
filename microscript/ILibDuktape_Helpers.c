@@ -1105,7 +1105,7 @@ void* ILibDuktape_Immediate(duk_context *ctx, void ** args, int argsLen, ILibDuk
 	duk_push_pointer(ctx, callback);									// [setImmediate][this][func][userFunc]
 	duk_push_array(ctx);												// [setImmediate][this][func][userFunc][array]
 
-	while (args != NULL && args[i] != NULL && i < argsLen)
+	while (args != NULL && i < argsLen && args[i] != NULL)
 	{
 		duk_get_prop_string(ctx, -1, "push");							// [setImmediate][this][func][userFunc][array][push]
 		duk_dup(ctx, -2);												// [setImmediate][this][func][userFunc][array][push][this]
@@ -1160,7 +1160,7 @@ void* ILibDuktape_Interval(duk_context *ctx, void **args, int argsLen, int delay
 	duk_push_pointer(ctx, callback);									// [setInterval][this][func][delay][userFunc]
 	duk_push_array(ctx);												// [setInterval][this][func][delay][userFunc][array]
 
-	while (args[i] != NULL && i < argsLen)
+	while (args != NULL && i < argsLen && args[i] != NULL)
 	{
 		duk_get_prop_string(ctx, -1, "push");							// [setInterval][this][func][delay][userFunc][array][push]
 		duk_dup(ctx, -2);												// [setInterval][this][func][delay][userFunc][array][push][this]
@@ -1277,8 +1277,10 @@ void Duktape_Console_LogEx(duk_context *ctx, ILibDuktape_LogTypes logType, char 
 	if (ctx != NULL && format != NULL)
 	{
 		va_start(argptr, format);
-		len += vsnprintf(dest + len, sizeof(dest) - len, format, argptr);
+		len = vsnprintf(dest, sizeof(dest), format, argptr);
 		va_end(argptr);
+		if (len < 0) { len = 0; }
+		else if (len > (int)sizeof(dest) - 1) { len = (int)sizeof(dest) - 1; } // Truncated: only bytes actually stored
 	}
 
 	Duktape_Console_Log(ctx, duk_ctx_chain(ctx), logType, dest, (duk_size_t)len);

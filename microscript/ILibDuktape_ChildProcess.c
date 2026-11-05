@@ -513,6 +513,9 @@ duk_ret_t ILibDuktape_ChildProcess_execFile(duk_context *ctx)
 	char **envargs = NULL;
 
 	if (nargs > 32) { return(ILibDuktape_Error(ctx, "Too many parameters")); }
+#ifdef WIN32
+	if (target == NULL || targetLen == 0 || memchr(target, 0, targetLen) != NULL) { return(ILibDuktape_Error(ctx, "Invalid executable path")); }
+#endif
 
 	for (i = 0; i < nargs; ++i)
 	{
@@ -522,13 +525,20 @@ duk_ret_t ILibDuktape_ChildProcess_execFile(duk_context *ctx)
 			int arrLen = (int)duk_get_length(ctx, i);
 #ifdef WIN32
 			args = (char**)_alloca((arrLen + 1) * sizeof(char*));
+			if (arrLen == 0) { return(ILibDuktape_Error(ctx, "Windows argv must include argv[0]")); }
 #else
 			args = (char**)alloca((arrLen + 1) * sizeof(char*));
 #endif
 			for (x = 0; x < arrLen; ++x)
 			{
 				duk_get_prop_index(ctx, i, x);
+#ifdef WIN32
+				duk_size_t argLen;
+				args[x] = (char*)duk_require_lstring(ctx, -1, &argLen);
+				if (memchr(args[x], 0, argLen) != NULL) { return(ILibDuktape_Error(ctx, "Windows argv contains NUL")); }
+#else
 				args[x] = (char*)duk_get_string(ctx, -1);
+#endif
 			}
 			args[x] = NULL;
 		}
@@ -543,6 +553,7 @@ duk_ret_t ILibDuktape_ChildProcess_execFile(duk_context *ctx)
 			uid = Duktape_GetIntPropertyValue(ctx, i, "uid", -1);
 #ifdef WIN32
 			if (uid >= 0 && spawnType == ILibProcessPipe_SpawnTypes_USER) { spawnType = ILibProcessPipe_SpawnTypes_SPECIFIED_USER; }
+			if (Duktape_GetBooleanProperty(ctx, i, "windowsRawCommandLine", 0) != 0) { spawnType |= ILibProcessPipe_SpawnTypes_WINDOWS_RAW_COMMAND; }
 #endif
 			if (Duktape_GetBooleanProperty(ctx, i, "detached", 0) != 0) { spawnType |= ILibProcessPipe_SpawnTypes_POSIX_DETACHED; }
 			if (duk_has_prop_string(ctx, i, "env"))

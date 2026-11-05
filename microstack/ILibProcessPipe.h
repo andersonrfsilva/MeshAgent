@@ -41,6 +41,7 @@ typedef enum ILibProcessPipe_SpawnTypes
 	ILibProcessPipe_SpawnTypes_TERM			= 3,
 	ILibProcessPipe_SpawnTypes_DETACHED		= 4,
 	ILibProcessPipe_SpawnTypes_SPECIFIED_USER = 5,
+	ILibProcessPipe_SpawnTypes_WINDOWS_RAW_COMMAND = 0x4000, //!< Explicit single raw Windows command line, passed verbatim.
 	ILibProcessPipe_SpawnTypes_POSIX_DETACHED = 0x8000
 }ILibProcessPipe_SpawnTypes;
 
@@ -73,6 +74,7 @@ void ILibProcessPipe_FreePipe(ILibProcessPipe_Pipe pipeObject);
 
 ILibProcessPipe_Manager ILibProcessPipe_Manager_Create(void *chain);
 int ILibProcessPipe_Process_IsDetached(ILibProcessPipe_Process p);
+// Windows parameters are literal UTF-8 argv, including argv[0], unless WINDOWS_RAW_COMMAND is explicitly set.
 ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_Manager pipeManager, char* target, char* const* parameters, ILibProcessPipe_SpawnTypes spawnType, void *sessionId, void *envvars, int extraMemorySize);
 #define ILibProcessPipe_Manager_SpawnProcess(pipeManager, target, parameters) ILibProcessPipe_Manager_SpawnProcessEx2(pipeManager, target, parameters, ILibProcessPipe_SpawnTypes_DEFAULT, 0)
 #define ILibProcessPipe_Manager_SpawnProcessEx(pipeManager, target, parameters, spawnType) ILibProcessPipe_Manager_SpawnProcessEx2(pipeManager, target, parameters, spawnType, 0)

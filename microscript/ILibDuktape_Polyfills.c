@@ -125,18 +125,18 @@ duk_ret_t ILibDuktape_Polyfills_Buffer_randomFill(duk_context *ctx)
 	int start, length;
 	char *buffer;
 	duk_size_t bufferLen;
+	int nargs = duk_get_top(ctx);
 
-	start = (int)(duk_get_top(ctx) == 0 ? 0 : duk_require_int(ctx, 0));
-	length = (int)(duk_get_top(ctx) == 2 ? duk_require_int(ctx, 1) : -1);
+	start = nargs == 0 ? 0 : (int)duk_require_int(ctx, 0);
+	length = nargs == 2 ? (int)duk_require_int(ctx, 1) : -1;
 
 	duk_push_this(ctx);
 	buffer = (char*)Duktape_GetBuffer(ctx, -1, &bufferLen);
-	if ((duk_size_t)length > bufferLen || length < 0)
-	{
-		length = (int)(bufferLen - start);
-	}
+	if (start < 0 || (duk_size_t)start > bufferLen) { return(ILibDuktape_Error(ctx, "Buffer.randomFill(): invalid start offset")); }
+	if (nargs != 2) { length = (int)(bufferLen - (duk_size_t)start); }
+	if (length < 0 || (duk_size_t)length > bufferLen - (duk_size_t)start) { return(ILibDuktape_Error(ctx, "Buffer.randomFill(): invalid length")); }
 
-	util_random(length, buffer + start);
+	if (length > 0) { util_random(length, buffer + start); }
 	return(0);
 }
 duk_ret_t ILibDuktape_Polyfills_Buffer_toString(duk_context *ctx)
@@ -1071,7 +1071,7 @@ duk_ret_t ILibDuktape_ntohl(duk_context *ctx)
 	char *buffer = Duktape_GetBuffer(ctx, 0, &bufferLen);
 	int offset = duk_require_int(ctx, 1);
 
-	if ((int)bufferLen < (4 + offset)) { return(ILibDuktape_Error(ctx, "buffer too small")); }
+	if (offset < 0 || (duk_size_t)offset > bufferLen || bufferLen - (duk_size_t)offset < 4) { return(ILibDuktape_Error(ctx, "buffer too small")); }
 	duk_push_int(ctx, ntohl(ILibUnaligned_Read32(buffer + offset)));
 	return 1;
 }
@@ -1081,7 +1081,7 @@ duk_ret_t ILibDuktape_ntohs(duk_context *ctx)
 	char *buffer = Duktape_GetBuffer(ctx, 0, &bufferLen);
 	int offset = duk_require_int(ctx, 1);
 
-	if ((int)bufferLen < 2 + offset) { return(ILibDuktape_Error(ctx, "buffer too small")); }
+	if (offset < 0 || (duk_size_t)offset > bufferLen || bufferLen - (duk_size_t)offset < 2) { return(ILibDuktape_Error(ctx, "buffer too small")); }
 	duk_push_int(ctx, ntohs(ILibUnaligned_Read16(buffer + offset)));
 	return 1;
 }
@@ -1092,7 +1092,7 @@ duk_ret_t ILibDuktape_htonl(duk_context *ctx)
 	int offset = duk_require_int(ctx, 1);
 	unsigned int val = (unsigned int)duk_require_int(ctx, 2);
 
-	if ((int)bufferLen < (4 + offset)) { return(ILibDuktape_Error(ctx, "buffer too small")); }
+	if (offset < 0 || (duk_size_t)offset > bufferLen || bufferLen - (duk_size_t)offset < 4) { return(ILibDuktape_Error(ctx, "buffer too small")); }
 	ILibUnaligned_Write32(buffer + offset, htonl(val));
 	return 0;
 }
@@ -1103,7 +1103,7 @@ duk_ret_t ILibDuktape_htons(duk_context *ctx)
 	int offset = duk_require_int(ctx, 1);
 	unsigned int val = (unsigned int)duk_require_int(ctx, 2);
 
-	if ((int)bufferLen < (2 + offset)) { return(ILibDuktape_Error(ctx, "buffer too small")); }
+	if (offset < 0 || (duk_size_t)offset > bufferLen || bufferLen - (duk_size_t)offset < 2) { return(ILibDuktape_Error(ctx, "buffer too small")); }
 	ILibUnaligned_Write16(buffer + offset, htons((unsigned short)val));
 	return 0;
 }
@@ -1179,7 +1179,8 @@ void ILibDuktape_Polyfills_timer_elapsed(void *obj)
 	if (ptrs->timerType == ILibDuktape_Timer_Type_INTERVAL)
 	{
 		char *metadata = ILibLifeTime_GetCurrentTriggeredMetadata(ILibGetBaseTimer(duk_ctx_chain(ctx)));
-		ILibLifeTime_AddEx3(ILibGetBaseTimer(Duktape_GetChain(ctx)), ptrs, ptrs->timeout, ILibDuktape_Polyfills_timer_elapsed, NULL, metadata);
+		duk_push_pointer(ctx, ILibLifeTime_AddEx3(ILibGetBaseTimer(Duktape_GetChain(ctx)), ptrs, ptrs->timeout, ILibDuktape_Polyfills_timer_elapsed, NULL, metadata));	// [func][this][argArray][token]
+		duk_put_prop_string(ctx, -3, "\xFF_token");																																// [func][this][argArray]
 	}
 	else
 	{
@@ -1188,6 +1189,7 @@ void ILibDuktape_Polyfills_timer_elapsed(void *obj)
 		duk_del_prop_string(ctx, -1, Duktape_GetStashKey(ptrs->object));
 		duk_pop(ctx);
 
+		duk_del_prop_string(ctx, -2, "\xFF_token");
 		duk_del_prop_string(ctx, -2, "\xFF_callback");
 		duk_del_prop_string(ctx, -2, "\xFF_argArray");
 		duk_del_prop_string(ctx, -2, ILibDuktape_Timer_Ptrs);
@@ -1305,6 +1307,7 @@ duk_ret_t ILibDuktape_Polyfills_timer_clear(duk_context *ctx)
 
 	duk_dup(ctx, 0);
 	duk_del_prop_string(ctx, -1, "\xFF_argArray");
+	duk_del_prop_string(ctx, -1, "\xFF_token");
 
 	duk_get_prop_string(ctx, 0, ILibDuktape_Timer_Ptrs);
 	ptrs = (ILibDuktape_Timer*)Duktape_GetBuffer(ctx, -1, NULL);

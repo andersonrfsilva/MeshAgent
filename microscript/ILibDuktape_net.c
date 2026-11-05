@@ -160,6 +160,7 @@ void ILibDuktape_net_server_IPC_ResumeSink(ILibDuktape_DuplexStream *sender, voi
 int ILibDuktape_net_server_IPC_unshiftSink(ILibDuktape_DuplexStream *sender, int unshiftBytes, void *user);
 duk_ret_t ILibDuktape_net_server_IPC_ConnectSink_Finalizer(duk_context *ctx);
 BOOL ILibDuktape_server_ipc_ReadSink(void *chain, HANDLE h, ILibWaitHandle_ErrorStatus status, char *buffer, DWORD bytesRead, void* user);
+static void ILibDuktape_net_IPC_CloseHandles(ILibDuktape_net_WindowsIPC *winIPC);
 #endif
 
 void ILibDuktape_net_socket_OnData(ILibAsyncSocket_SocketModule socketModule, char* buffer, int *p_beginPointer, int endPointer, ILibAsyncSocket_OnInterrupt* OnInterrupt, void **user, int *PAUSE)
@@ -331,6 +332,7 @@ duk_ret_t ILibDuktape_net_socket_connect_errorDispatch(duk_context *ctx)
 void ILibDuktape_net_socket_ipc_error(duk_context *ctx, void ** args, int argsLen)
 {
 	ILibDuktape_net_WindowsIPC *winIPC = ((ILibDuktape_net_WindowsIPC**)args)[0];
+	if (!ILibMemory_CanaryOK(winIPC)) { return; }
 	ILibDuktape_EventEmitter_SetupEmit(winIPC->ctx, winIPC->mSocket, "error");		// [emit][this][error]
 	duk_push_string(winIPC->ctx, "Error Connecting Named Pipe");					// [emit][this][error][err]
 	duk_pcall_method(winIPC->ctx, 2); duk_pop(winIPC->ctx);							// ...
@@ -454,9 +456,16 @@ duk_ret_t ILibDuktape_net_socket_connect(duk_context *ctx)
 		winIPC->metadata = "net.ipcSocket";
 		winIPC->bufferLength = ILibDuktape_net_IPC_BUFFERSIZE;
 		ILibMemory_ReallocateRaw(&(winIPC->buffer), ILibDuktape_net_IPC_BUFFERSIZE);
+		ILibDuktape_EventEmitter_PrependOnce(ctx, -1, "~", ILibDuktape_net_server_IPC_ConnectSink_Finalizer);
+		if (winIPC->read_overlapped.hEvent == NULL || winIPC->write_overlapped.hEvent == NULL)
+		{
+			ILibDuktape_net_IPC_CloseHandles(winIPC);
+			return(ILibDuktape_Error(ctx, "Error Creating Named Pipe Events"));
+		}
 
 		if ((winIPC->mPipeHandle = CreateFileA(path, GENERIC_READ | FILE_WRITE_DATA, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0)) == INVALID_HANDLE_VALUE)
 		{
+			ILibDuktape_net_IPC_CloseHandles(winIPC);
 			// We'll emit the 'error' event on the next event loop, becuase if 'createConnection' was called, there is no way the event listener is set yet
 			ILibDuktape_Immediate(ctx, (void**)&winIPC, 1, ILibDuktape_net_socket_ipc_error);
 		}
@@ -473,7 +482,6 @@ duk_ret_t ILibDuktape_net_socket_connect(duk_context *ctx)
 			{
 				// No connectListener was specified, so we need to hook it, becuase otherwise the caller has no way to receive this event
 				ILibDuktape_EventEmitter_SetupOn(winIPC->ctx, winIPC->mSocket, "newListener");		// [on][this][newListener]
-				ILibDuktape_EventEmitter_PrependOnce(winIPC->ctx, -2, "~", ILibDuktape_net_server_IPC_ConnectSink_Finalizer);
 				duk_push_c_function(winIPC->ctx, ILibDuktape_net_ipcSocket_connectHook, 2);			// [on][this][newListener][func]
 				if (duk_pcall_method(winIPC->ctx, 2) != 0)
 				{
@@ -483,7 +491,6 @@ duk_ret_t ILibDuktape_net_socket_connect(duk_context *ctx)
 			else
 			{
 				ILibDuktape_EventEmitter_SetupEmit(winIPC->ctx, winIPC->mSocket, "connect");		//[emit][this][connect]
-				ILibDuktape_EventEmitter_PrependOnce(winIPC->ctx, -2, "~", ILibDuktape_net_server_IPC_ConnectSink_Finalizer);
 				if (duk_pcall_method(winIPC->ctx, 1) != 0)
 				{
 					ILibDuktape_Process_UncaughtExceptionEx(winIPC->ctx, "Error in net.socket.connect.onConnect(): ");
@@ -954,8 +961,10 @@ void ILibDuktape_net_server_OnReceive(ILibAsyncServerSocket_ServerModule AsyncSe
 	ILibDuktape_net_server_session *session = (ILibDuktape_net_server_session*)*user;
 	if (!ILibMemory_CanaryOK(session)) { *p_beginPointer = endPointer;  return; }
 
+	if (*p_beginPointer < 0 || *p_beginPointer > endPointer) { *p_beginPointer = endPointer; return; }
+
 	session->unshiftBytes = 0;
-	ILibDuktape_DuplexStream_WriteData(session->stream, buffer + *p_beginPointer, endPointer);
+	ILibDuktape_DuplexStream_WriteData(session->stream, buffer + *p_beginPointer, endPointer - *p_beginPointer);
 	*p_beginPointer = endPointer - session->unshiftBytes;
 }
 void ILibDuktape_net_server_OnInterrupt(ILibAsyncServerSocket_ServerModule AsyncServerSocketModule, ILibAsyncServerSocket_ConnectionToken ConnectionToken, void *user)
@@ -974,6 +983,11 @@ BOOL ILibDuktape_server_ipc_ReadSink(void *chain, HANDLE h, ILibWaitHandle_Error
 {
 	ILibDuktape_net_WindowsIPC *winIPC = (ILibDuktape_net_WindowsIPC*)user;
 	int consumed = 0;
+	if (!ILibMemory_CanaryOK(winIPC) || winIPC->mPipeHandle == NULL) { return(FALSE); }
+	duk_context *ctx = winIPC->ctx;
+	duk_idx_t top = duk_get_top(ctx);
+	duk_push_heapptr(ctx, winIPC->mSocket);
+	duk_get_prop_string(ctx, -1, ILibDuktape_net_WindowsIPC_Buffer);
 
 	if (status == ILibWaitHandle_ErrorStatus_NONE)
 	{
@@ -984,6 +998,7 @@ BOOL ILibDuktape_server_ipc_ReadSink(void *chain, HANDLE h, ILibWaitHandle_Error
 			if (winIPC->totalRead > 0)
 			{
 				ILibDuktape_DuplexStream_WriteData(winIPC->ds, winIPC->buffer + winIPC->bufferOffset, winIPC->totalRead);
+				if (winIPC->mPipeHandle == NULL) { duk_set_top(ctx, top); return(FALSE); }
 			}
 			if (winIPC->unshiftedBytes > winIPC->totalRead) { winIPC->unshiftedBytes = winIPC->totalRead; }
 			consumed = winIPC->totalRead - winIPC->unshiftedBytes;
@@ -1004,10 +1019,12 @@ BOOL ILibDuktape_server_ipc_ReadSink(void *chain, HANDLE h, ILibWaitHandle_Error
 				winIPC->bufferLength = winIPC->bufferLength == 0 ? ILibDuktape_net_IPC_BUFFERSIZE : winIPC->bufferLength * 2;
 			}
 			ILibChain_ReadEx2(chain, h, &(winIPC->read_overlapped), winIPC->buffer + winIPC->bufferOffset + winIPC->totalRead, winIPC->bufferLength - winIPC->totalRead, ILibDuktape_server_ipc_ReadSink, winIPC, winIPC->metadata);
+			duk_set_top(ctx, top);
 			return(TRUE);
 		}
 		else
 		{
+			duk_set_top(ctx, top);
 			return(FALSE);
 		}
 	}
@@ -1029,6 +1046,7 @@ BOOL ILibDuktape_server_ipc_ReadSink(void *chain, HANDLE h, ILibWaitHandle_Error
 			duk_pop_2(_ctx);												// ...
 		}
 
+		duk_set_top(ctx, top);
 		return(FALSE);
 	}
 }
@@ -1036,6 +1054,16 @@ BOOL ILibDuktape_server_ipc_WriteSink(void *chain, HANDLE h, ILibWaitHandle_Erro
 {
 	if (!ILibMemory_CanaryOK(user)) { return(FALSE); }
 	ILibDuktape_net_WindowsIPC *winIPC = (ILibDuktape_net_WindowsIPC*)user;
+	if (status != ILibWaitHandle_ErrorStatus_NONE)
+	{
+		duk_context *ctx = winIPC->ctx;
+		ILibDuktape_net_IPC_CloseHandles(winIPC);
+		ILibDuktape_EventEmitter_SetupEmit(ctx, winIPC->mSocket, "error");
+		duk_push_error_object(ctx, DUK_ERR_ERROR, "net.ipcSocket: Windows write failed");
+		if (duk_pcall_method(ctx, 2) != 0) { ILibDuktape_Process_UncaughtException(ctx); }
+		duk_pop(ctx);
+		return(FALSE);
+	}
 	duk_idx_t top = duk_get_top(winIPC->ctx);
 	duk_size_t bufLen;
 	char *buf;
@@ -1143,6 +1171,30 @@ ILibTransport_DoneState ILibDuktape_net_server_IPC_WriteSink(ILibDuktape_DuplexS
 
 	return(ILibTransport_DoneState_INCOMPLETE);
 }
+static void ILibDuktape_net_IPC_CloseHandles(ILibDuktape_net_WindowsIPC *winIPC)
+{
+	HANDLE pipe = winIPC->mPipeHandle;
+	winIPC->mPipeHandle = NULL;
+	if (winIPC->overlapped.hEvent != NULL) { ILibChain_RemoveWaitHandle(winIPC->mChain, winIPC->overlapped.hEvent); }
+	if (winIPC->read_overlapped.hEvent != NULL) { ILibChain_RemoveWaitHandleEx(winIPC->mChain, winIPC->read_overlapped.hEvent, 1); }
+	if (winIPC->write_overlapped.hEvent != NULL) { ILibChain_RemoveWaitHandleEx(winIPC->mChain, winIPC->write_overlapped.hEvent, 1); }
+	ILibChain_CancelOverlapped(pipe, &winIPC->overlapped);
+	ILibChain_CancelOverlapped(pipe, &winIPC->read_overlapped);
+	ILibChain_CancelOverlapped(pipe, &winIPC->write_overlapped);
+	if (winIPC->reservedState != NULL)
+	{
+		ILibChain_WaitHandle_DestroySavedState(winIPC->mChain, winIPC->reservedState);
+		winIPC->reservedState = NULL;
+	}
+	if (pipe != NULL && pipe != INVALID_HANDLE_VALUE)
+	{
+		if (winIPC->mServer != NULL) { DisconnectNamedPipe(pipe); }
+		CloseHandle(pipe);
+	}
+	if (winIPC->overlapped.hEvent != NULL) { CloseHandle(winIPC->overlapped.hEvent); winIPC->overlapped.hEvent = NULL; }
+	if (winIPC->read_overlapped.hEvent != NULL) { CloseHandle(winIPC->read_overlapped.hEvent); winIPC->read_overlapped.hEvent = NULL; }
+	if (winIPC->write_overlapped.hEvent != NULL) { CloseHandle(winIPC->write_overlapped.hEvent); winIPC->write_overlapped.hEvent = NULL; }
+}
 void ILibDuktape_net_server_IPC_EndSink(ILibDuktape_DuplexStream *stream, void *user)
 {
 	if (!ILibMemory_CanaryOK(user)) { return; }
@@ -1150,24 +1202,8 @@ void ILibDuktape_net_server_IPC_EndSink(ILibDuktape_DuplexStream *stream, void *
 	if (winIPC->mServer != NULL && winIPC->mPipeHandle == NULL) { return; } // Already Closed
 	winIPC->endCalled = 1;
 	if (winIPC->metadata != NULL) { ILibMemory_Free(winIPC->metadata); winIPC->metadata = NULL; }
-	if (winIPC->reservedState != NULL)
-	{
-		ILibChain_WaitHandle_DestroySavedState(winIPC->mChain, winIPC->reservedState);
-		winIPC->reservedState = NULL;
-	}
-	else
-	{
-		// We probably aren't paused, so we need to remove our wait handles
-		if (winIPC->read_overlapped.hEvent != NULL) { ILibChain_RemoveWaitHandleEx(winIPC->mChain, winIPC->read_overlapped.hEvent, 1); }
-		if (winIPC->write_overlapped.hEvent != NULL) { ILibChain_RemoveWaitHandleEx(winIPC->mChain, winIPC->write_overlapped.hEvent, 1); }
-	}
-	if (winIPC->mPipeHandle != NULL) 
-	{
-		if (winIPC->mServer != NULL) { DisconnectNamedPipe(winIPC->mPipeHandle); }
-		CloseHandle(winIPC->mPipeHandle); winIPC->mPipeHandle = NULL; 
-	}
-	if (winIPC->read_overlapped.hEvent != NULL) { CloseHandle(winIPC->read_overlapped.hEvent); winIPC->read_overlapped.hEvent = NULL; }
-	if (winIPC->write_overlapped.hEvent != NULL) { CloseHandle(winIPC->write_overlapped.hEvent); winIPC->write_overlapped.hEvent = NULL; }
+	// Stop new operations and drain kernel I/O while the socket still roots its buffers.
+	ILibDuktape_net_IPC_CloseHandles(winIPC);
 
 	if (winIPC != NULL && winIPC->mServer != NULL)
 	{
@@ -1230,25 +1266,9 @@ duk_ret_t ILibDuktape_net_server_IPC_ConnectSink_Finalizer(duk_context *ctx)
 	ILibDuktape_net_WindowsIPC *winIPC = (ILibDuktape_net_WindowsIPC*)Duktape_GetBufferProperty(ctx, 0, ILibDuktape_net_WindowsIPC_Buffer);
 	if (winIPC != NULL)
 	{
-		if (winIPC->mPipeHandle != NULL)
-		{
-			CloseHandle(winIPC->mPipeHandle);
-			winIPC->mPipeHandle = NULL;
-		}
-		if (winIPC->read_overlapped.hEvent != NULL)
-		{
-			ILibChain_RemoveWaitHandleEx(duk_ctx_chain(ctx), winIPC->read_overlapped.hEvent, 1);
-			CloseHandle(winIPC->read_overlapped.hEvent);
-			winIPC->read_overlapped.hEvent = NULL;
-		}
-		if (winIPC->write_overlapped.hEvent != NULL)
-		{
-			ILibChain_RemoveWaitHandleEx(duk_ctx_chain(ctx), winIPC->write_overlapped.hEvent, 1);
-			CloseHandle(winIPC->write_overlapped.hEvent);
-			winIPC->write_overlapped.hEvent = NULL;
-		}
+		ILibDuktape_net_IPC_CloseHandles(winIPC);
 		
-		if (winIPC->buffer != NULL) { free(winIPC->buffer); }
+		if (winIPC->buffer != NULL) { free(winIPC->buffer); winIPC->buffer = NULL; }
 		if (winIPC->metadata != NULL) { ILibMemory_Free(winIPC->metadata); winIPC->metadata = NULL; }
 	}
 	return(0);
@@ -1269,6 +1289,20 @@ duk_ret_t ILibDuktape_net_server_IPC_connection_metadata(duk_context *ctx)
 }
 BOOL ILibDuktape_net_server_IPC_ConnectSink(void *chain, HANDLE event, ILibWaitHandle_ErrorStatus status, void* user)
 {
+	if (ILibMemory_CanaryOK(user) && status != ILibWaitHandle_ErrorStatus_NONE)
+	{
+		ILibDuktape_net_WindowsIPC *winIPC = (ILibDuktape_net_WindowsIPC*)user;
+		duk_context *ctx = winIPC->ctx;
+		ILibDuktape_net_IPC_CloseHandles(winIPC);
+		if (status != ILibWaitHandle_ErrorStatus_REMOVED)
+		{
+			ILibDuktape_EventEmitter_SetupEmit(ctx, winIPC->mServer, "error");
+			duk_push_error_object(ctx, DUK_ERR_ERROR, "net.ipcServer: Windows connection wait failed");
+			if (duk_pcall_method(ctx, 2) != 0) { ILibDuktape_Process_UncaughtException(ctx); }
+			duk_pop(ctx);
+		}
+		return(FALSE);
+	}
 	if (ILibMemory_CanaryOK(user) && status == ILibWaitHandle_ErrorStatus_NONE)
 	{
 		ILibDuktape_net_WindowsIPC *winIPC = (ILibDuktape_net_WindowsIPC*)user;
@@ -1499,6 +1533,11 @@ duk_ret_t ILibDuktape_net_server_listen(duk_context *ctx)
 		winIPC->mChain = duk_ctx_chain(ctx);
 		winIPC->clientConnected = FALSE;
 		winIPC->metadata = "net.ipcServer";
+		if (winIPC->overlapped.hEvent == NULL || winIPC->read_overlapped.hEvent == NULL || winIPC->write_overlapped.hEvent == NULL)
+		{
+			ILibDuktape_net_IPC_CloseHandles(winIPC);
+			return(ILibDuktape_Error(ctx, "Error Creating Named Pipe Events"));
+		}
 
 		duk_eval_string(ctx, "require('child_process');");
 		duk_pop(ctx);
@@ -1534,12 +1573,45 @@ duk_ret_t ILibDuktape_net_server_listen(duk_context *ctx)
 		if (winIPC->mPipeHandle == INVALID_HANDLE_VALUE)
 		{
 			DWORD err = GetLastError();
-			CloseHandle(winIPC->overlapped.hEvent); winIPC->overlapped.hEvent = NULL;
+			ILibDuktape_net_IPC_CloseHandles(winIPC);
+			if (pIPC_SA != NULL) { LocalFree(IPC_ACL); }
 			return(ILibDuktape_Error(ctx, "Error Creating Named Pipe: %s", ipc));
 		}
 		//printf("ConnectNamedPipe(%s)\n", ipc);
 		duk_push_sprintf(ctx, "net.ipcServer [listen: %s]", ipc);
-		ConnectNamedPipe(winIPC->mPipeHandle, &winIPC->overlapped);
+#ifdef ILIB_PROCESSPIPE_TESTING
+		HANDLE testClient = INVALID_HANDLE_VALUE;
+		char testConnect[2];
+		if (GetEnvironmentVariableA("ILIB_PROCESSPIPE_CONNECT_BEFORE_LISTEN", testConnect, sizeof(testConnect)) != 0)
+		{
+			testClient = CreateFileA(ipc, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+			if (testClient == INVALID_HANDLE_VALUE)
+			{
+				ILibDuktape_net_IPC_CloseHandles(winIPC);
+				if (pIPC_SA != NULL) { LocalFree(IPC_ACL); }
+				return(ILibDuktape_Error(ctx, "Connect-before-listen test setup failed"));
+			}
+		}
+#endif
+		BOOL connected = ConnectNamedPipe(winIPC->mPipeHandle, &winIPC->overlapped);
+		DWORD connectError = connected ? ERROR_SUCCESS : GetLastError();
+#ifdef ILIB_PROCESSPIPE_TESTING
+		if (testClient != INVALID_HANDLE_VALUE)
+		{
+			CloseHandle(testClient);
+			if (connectError == ERROR_PIPE_CONNECTED) { fprintf(stderr, "ILIB_PROCESSPIPE_TEST: ERROR_PIPE_CONNECTED\n"); }
+		}
+#endif
+		if (connected || connectError == ERROR_PIPE_CONNECTED)
+		{
+			SetEvent(winIPC->overlapped.hEvent);
+		}
+		else if (connectError != ERROR_IO_PENDING)
+		{
+			ILibDuktape_net_IPC_CloseHandles(winIPC);
+			if (pIPC_SA != NULL) { LocalFree(IPC_ACL); }
+			return(ILibDuktape_Error(ctx, "Error Connecting Named Pipe: %lu", connectError));
+		}
 		ILibChain_AddWaitHandleEx(duk_ctx_chain(ctx), winIPC->overlapped.hEvent, -1, ILibDuktape_net_server_IPC_ConnectSink, winIPC, (char*)duk_get_string(ctx, -1));
 		duk_pop(ctx);
 
@@ -1648,9 +1720,7 @@ duk_ret_t ILibDuktape_net_server_Finalizer(duk_context *ctx)
 		ipc = (ILibDuktape_net_WindowsIPC*)Duktape_GetBuffer(ctx, -1, NULL);
 		if (ipc != NULL && ipc->overlapped.hEvent != NULL)
 		{
-			ILibChain_RemoveWaitHandle(duk_ctx_chain(ctx), ipc->overlapped.hEvent);
-			if (ipc->mPipeHandle != NULL) { CloseHandle(ipc->mPipeHandle); ipc->mPipeHandle = NULL; }
-			if (ipc->overlapped.hEvent != NULL) { CloseHandle(ipc->overlapped.hEvent); ipc->overlapped.hEvent = NULL; }
+			ILibDuktape_net_IPC_CloseHandles(ipc);
 		}
 		duk_pop(ctx);														// [array]
 	}
@@ -1740,15 +1810,7 @@ duk_ret_t ILibDuktape_net_server_close(duk_context *ctx)
 				if (winIPC->clientConnected == FALSE)
 				{
 					// This object is listening for a new connection
-					DisconnectNamedPipe(winIPC->mPipeHandle);
-					CancelIoEx(winIPC->mPipeHandle, NULL);
-					CloseHandle(winIPC->mPipeHandle);
-					winIPC->mPipeHandle = NULL;
-					ILibChain_RemoveWaitHandle(duk_ctx_chain(ctx), winIPC->overlapped.hEvent);
-
-					if (winIPC->overlapped.hEvent != NULL) { CloseHandle(winIPC->overlapped.hEvent); winIPC->overlapped.hEvent = NULL; }
-					if (winIPC->read_overlapped.hEvent != NULL) { CloseHandle(winIPC->read_overlapped.hEvent); winIPC->read_overlapped.hEvent = NULL; }
-					if (winIPC->write_overlapped.hEvent != NULL) { CloseHandle(winIPC->write_overlapped.hEvent); winIPC->write_overlapped.hEvent = NULL; }
+					ILibDuktape_net_IPC_CloseHandles(winIPC);
 				}
 				else
 				{
