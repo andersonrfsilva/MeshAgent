@@ -9,6 +9,15 @@ permissions:
   contents: read
 
 jobs:
+  native-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v7
+      - name: Install Packages
+        run: sudo apt-get update && sudo apt-get install -y build-essential
+      - name: Native ASan and UBSan tests
+        run: make test
   linux-build-x86:
     runs-on: ubuntu-24.04
     steps:
