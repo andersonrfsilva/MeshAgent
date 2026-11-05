@@ -108,8 +108,8 @@ extern DWORD WINAPI kvm_server_mainloop(LPVOID Param);
 #endif
 
 #include <Shlwapi.h>
-#define SmoothingModeAntiAlias 5
-#define InterpolationModeBicubic 8
+#define SmoothingModeAntiAlias 4
+#define InterpolationModeBicubic 4
 
 
 HMODULE _gdip = NULL;

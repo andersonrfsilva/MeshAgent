@@ -26,7 +26,10 @@ function Build-Native {
     Assert $globals.Success 'Missing GDI globals'
     $image = [regex]::Match($service, '(?m)^char image_b64\[\]\s*=.*?;\s*$')
     Assert $image.Success 'Missing production image fixture'
-    $utilities = $globals.Value + "`n" + $image.Value + "`n#define SmoothingModeAntiAlias 5`n#define InterpolationModeBicubic 8`n"
+    $utilities = $globals.Value + "`n" + $image.Value + "`n"
+    foreach ($mode in @('SmoothingModeAntiAlias','InterpolationModeBicubic')) {
+        $utilities += [regex]::Match($service, '(?m)^#define ' + $mode + ' \d+').Value + "`n"
+    }
     foreach ($name in @('Service_ParseAddress','Service_IsUpdate','Dialog_DisplayIdentifier','Dialog_ButtonLabel','GdiPlusFlat_Release','GdiPlusFlat_Init','GetScaledImage')) {
         $utilities += (Function-Source $service $name) + "`n"
     }
@@ -59,11 +62,17 @@ if ($Case -eq 'All') {
     Invoke-Native $Case
 }
 
+function Start-Agent([string]$binary, [string]$arguments, [string]$label) {
+    $wrapper = Join-Path $runtime ("ma-028-$label.cmd")
+    $exitFile = Join-Path $runtime ("ma-028-$label.exit")
+    Remove-Item -LiteralPath $exitFile -ErrorAction SilentlyContinue
+    $command = "@echo off`r`n`"$binary`" $arguments > `"$runtime\ma-028-$label.out`" 2> `"$runtime\ma-028-$label.err`"`r`necho %ERRORLEVEL% > `"$exitFile`"`r`n"
+    [IO.File]::WriteAllText($wrapper, $command, [Text.Encoding]::ASCII)
+    return Start-Process -FilePath $env:ComSpec -ArgumentList @('/D', '/C', $wrapper) -PassThru -NoNewWindow
+}
 function Start-JavaScript([string]$script, [string]$label, [string]$binary = $Agent) {
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script))
-    return Start-Process -FilePath $binary -ArgumentList @('-b64exec', $encoded) -PassThru -NoNewWindow `
-        -RedirectStandardOutput (Join-Path $runtime ("ma-028-$label.out")) `
-        -RedirectStandardError (Join-Path $runtime ("ma-028-$label.err"))
+    return Start-Agent $binary ("-b64exec " + $encoded) $label
 }
 function Finish-Process($process, [string]$label, [int]$timeout = 30000) {
     if (-not $process.WaitForExit($timeout)) {
@@ -76,7 +85,8 @@ function Finish-Process($process, [string]$label, [int]$timeout = 30000) {
     $errors = Get-Content -LiteralPath (Join-Path $runtime ("ma-028-$label.err")) -Raw
     Write-Host $output
     if ($errors) { Write-Host $errors }
-    Assert ($process.ExitCode -eq 0) "$label exited $($process.ExitCode)"
+    $exitCode = [IO.File]::ReadAllText((Join-Path $runtime ("ma-028-$label.exit"))).Trim()
+    Assert ($exitCode -eq '0') "$label exited $exitCode"
     return $output
 }
 function Invoke-JavaScript([string]$script, [string]$label, [string]$binary = $Agent) {
@@ -130,14 +140,14 @@ function Invoke-LiveLifecycle {
         Copy-Item -LiteralPath $Agent -Destination $sourceBinary
         $fixture = "MeshID=0x43FEF862BF941B2BBE5964CC7CA02573BBFB94D5A717C5AA3FC103558347D0BE26840ACBD30FFF981F7F5A2083D0DABC`nMeshServer=wss://127.0.0.1:1/agent.ashx`nServerID=$('0' * 96)`n"
         [IO.File]::WriteAllText(($sourceBinary -replace '\.exe$', '.msh'), $fixture, [Text.Encoding]::ASCII)
-        $installer = Start-Process -FilePath $sourceBinary -ArgumentList @('-install', "--installPath=$destination", "--meshServiceName=$name", '--copy-msh=1') `
-            -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $runtime 'ma-028-install.out') -RedirectStandardError (Join-Path $runtime 'ma-028-install.err')
+        $installer = Start-Agent $sourceBinary ("-install --installPath=$destination --meshServiceName=$name --copy-msh=1") 'install'
         $service = Wait-ServiceState $name 'Running'
         $log = Join-Path $destination 'MeshAgent.log'
         Assert ((Test-Path -LiteralPath $log) -and ([IO.File]::ReadAllText($log) -match 'SERVICE_INIT_COMPLETE')) 'SCM RUNNING without initialization marker'
         $output = Finish-Process $installer 'install'
         Assert ($output -notmatch '\[ERROR\]') 'Disposable installation failed'
         Write-Host "Initial RUNNING PID=$($service.ProcessId); SERVICE_INIT_COMPLETE present"
+        & sc.exe query $name | Out-Host
 
         $oldPid = $service.ProcessId
         $since = Get-Date
@@ -148,9 +158,11 @@ function Invoke-LiveLifecycle {
         Finish-Process $restart 'external-restart' | Out-Null
         Assert-RestartEvents $since $service.DisplayName
         Write-Host "External restart PID=$oldPid->$($service.ProcessId)"
+        & sc.exe query $name | Out-Host
 
         & sc.exe stop $name | Out-Host
         Wait-ServiceState $name 'Stopped' | Out-Null
+        & sc.exe query $name | Out-Host
         $trigger = Join-Path $runtime 'ma-028-self-trigger'
         $result = Join-Path $runtime 'ma-028-self-result'
         [IO.File]::WriteAllText($trigger, 'restart')
@@ -170,9 +182,9 @@ function Invoke-LiveLifecycle {
         Assert ((Test-Path -LiteralPath $result) -and ([IO.File]::ReadAllText($result) -eq "isMe=true PID=$oldPid")) 'Self-restart branch did not run in service context'
         Assert-RestartEvents $since $service.DisplayName
         Write-Host "Self restart isMe=true PID=$oldPid->$($service.ProcessId)"
+        & sc.exe query $name | Out-Host
 
-        $uninstall = Start-Process -FilePath $installed -ArgumentList @('-uninstall', "--meshServiceName=$name") `
-            -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $runtime 'ma-028-uninstall.out') -RedirectStandardError (Join-Path $runtime 'ma-028-uninstall.err')
+        $uninstall = Start-Agent $installed ("-uninstall --meshServiceName=$name") 'uninstall'
         Finish-Process $uninstall 'uninstall' | Out-Null
         $until = [DateTime]::UtcNow.AddSeconds(35)
         while ((Service-Snapshot $name) -or (Test-Path -LiteralPath $installed)) {

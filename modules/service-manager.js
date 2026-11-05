@@ -49,49 +49,42 @@ function spawnServiceHelper(GM, kernel, script, deletePath)
     kernel.CloseHandle(info.Deref(GM.PointerSize, GM.PointerSize).Deref());
 }
 
-function restartServiceHelper(name)
-{
-    var service, timer, finished = false, deadline = Date.now() + 15000;
-    function finish(error)
-    {
-        if (finished) { return; }
-        finished = true;
-        if (timer) { clearTimeout(timer); timer = null; }
-        if (service) { service.close(); }
-        if (error) { console.log(String(error)); }
-        process._exit(error ? 1 : 0);
-    }
-    function running()
-    {
-        try
-        {
-            var status = service.status;
-            if (status.state == 'RUNNING') { finish(); return; }
-            if (status.state == 'UNKNOWN' || Date.now() >= deadline) { throw ('Restart wait failed: ' + status.state); }
-            timer = setTimeout(running, 250);
-        }
-        catch (e) { finish(e); }
-    }
-    try
-    {
-        service = require('service-manager').manager.getService(name);
-        timer = setTimeout(function () { finish('Restart stop timeout'); }, 15000);
-        service.stop().then(function ()
-        {
-            if (finished) { return; }
-            clearTimeout(timer); timer = null;
-            try
-            {
-                if (service.status.state != 'STOPPED') { throw ('Restart requires STOPPED'); }
-                service.start();
-                deadline = Date.now() + 15000;
-                running();
-            }
-            catch (e) { finish(e); }
-        }, finish);
-    }
-    catch (e) { finish(e); }
-}
+// Duktape does not preserve function source in Function.prototype.toString().
+var restartServiceHelper = [
+    'function(name) {',
+    'var service, timer, finished = false, deadline = Date.now() + 15000;',
+    'function finish(error) {',
+    '    if (finished) { return; }',
+    '    finished = true;',
+    '    if (timer) { clearTimeout(timer); timer = null; }',
+    '    if (service) { service.close(); }',
+    '    if (error) { console.log(String(error)); }',
+    '    process._exit(error ? 1 : 0);',
+    '}',
+    'function running() {',
+    '    try {',
+    '        var status = service.status;',
+    '        if (status.state == "RUNNING") { finish(); return; }',
+    '        if (status.state == "UNKNOWN" || Date.now() >= deadline) { throw ("Restart wait failed: " + status.state); }',
+    '        timer = setTimeout(running, 250);',
+    '    } catch (e) { finish(e); }',
+    '}',
+    'try {',
+    '    service = require("service-manager").manager.getService(name);',
+    '    timer = setTimeout(function () { finish("Restart stop timeout"); }, 15000);',
+    '    service.stop().then(function () {',
+    '        if (finished) { return; }',
+    '        clearTimeout(timer); timer = null;',
+    '        try {',
+    '            if (service.status.state != "STOPPED") { throw ("Restart requires STOPPED"); }',
+    '            service.start();',
+    '            deadline = Date.now() + 15000;',
+    '            running();',
+    '        } catch (e) { finish(e); }',
+    '    }, finish);',
+    '} catch (e) { finish(e); }',
+    '}'
+].join('\n');
 function failureActionToInteger(action)
 {
     var ret;
@@ -1119,7 +1112,7 @@ function serviceManager()
                         {
                             // In order to restart ourselves on Windows, we must spawn a detached child process, becuase we need to call start, once we are stopped
                             spawnServiceHelper(this._GM, this._proxy2,
-                                '(' + restartServiceHelper.toString() + ')(' + JSON.stringify(this.name) + ');');
+                                '(' + restartServiceHelper + ')(' + JSON.stringify(this.name) + ');');
                         }
                         else
                         {
