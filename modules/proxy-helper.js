@@ -90,7 +90,7 @@ function linux_getProxy()
 	    child.waitExit();
 	    if (child.stdout.str.trim() != '')
 	    {
-	        console.info1(' => FOUND: ' + child.stdout.str.trim());
+	        console.info1(' => FOUND: proxy settings (credentials redacted)');
 	        return (child.stdout.str.trim());
 	    }
     }
@@ -103,7 +103,7 @@ function linux_getProxy()
 	    child.stdout.str = ''; child.stdout.on('data', function (c) { this.str += c.toString(); });
 	    child.stdin.write("cat /etc/profile.d/proxy_setup | awk '" + '{ split($2, tok, "="); if(tok[1]=="http_proxy") { print tok[2]; }}\'\nexit\n');
 	    child.waitExit();
-	    console.info1(' => FOUND: ' + child.stdout.str.trim().split('\n')[0]);
+	    console.info1(' => FOUND: proxy settings (credentials redacted)');
 	    return (child.stdout.str.trim().split('\n')[0]);
     }
 
@@ -130,7 +130,7 @@ function linux_getProxy()
         child.waitExit();
         if (child.stdout.str.trim() != "")
         {
-            console.info1(' => FOUND: ' + child.stdout.str.trim());
+            console.info1(' => FOUND: proxy settings (credentials redacted)');
             return (child.stdout.str.trim());
         }
     }
@@ -158,7 +158,7 @@ function linux_getProxy()
         child.waitExit();
         if (child.stdout.str.trim() != "")
         {
-            console.info1(' => FOUND: ' + child.stdout.str.trim());
+            console.info1(' => FOUND: proxy settings (credentials redacted)');
             return (child.stdout.str.trim());
         }
     }
@@ -203,7 +203,7 @@ function linux_getProxy()
         child.waitExit();
         if (child.stdout.str.trim() != "")
         {
-            console.info1(' => FOUND: ' + child.stdout.str.trim());
+            console.info1(' => FOUND: proxy settings (credentials redacted)');
             return (child.stdout.str.trim());
         }
     }
@@ -258,7 +258,7 @@ function linux_getProxy()
 
         if (child.stdout.str.trim() != '')
         {
-            console.info1(' => FOUND: ' + child.stdout.str.trim());
+            console.info1(' => FOUND: proxy settings (credentials redacted)');
             return (child.stdout.str.trim());
         }
     }
@@ -335,7 +335,7 @@ function linux_getProxy()
                         tokens = items[i].split('=');
                         if(tokens[0] == 'https_proxy' || tokens[0] == 'http_proxy')
                         {
-                            console.info1(' => FOUND: ' + tokens[1].trim());
+                            console.info1(' => FOUND: proxy settings (credentials redacted)');
                             return (tokens[1].trim());
                         }
                     }
@@ -351,7 +351,7 @@ function linux_getProxy()
                         tokens = items[i].split('=');
                         if (tokens[0] == 'https_proxy' || tokens[0] == 'http_proxy')
                         {
-                            console.info1(' => FOUND: ' + tokens[1].trim());
+                            console.info1(' => FOUND: proxy settings (credentials redacted)');
                             return (tokens[1].trim());
                         }
                     }
@@ -403,7 +403,7 @@ function linux_getProxy()
         {
             if (setting.authEnabled)
             {
-                console.info1(' => FOUND: http://' + setting.username + ':' + setting.password + '@' + setting.host + ':' + setting.port);
+                console.info1(' => FOUND: proxy settings (credentials redacted)');
 
                 return ('http://' + setting.username + ':' + setting.password + '@' + setting.host + ':' + setting.port);
             }
