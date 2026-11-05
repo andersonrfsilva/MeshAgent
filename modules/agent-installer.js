@@ -261,6 +261,30 @@ function installService(params)
                 options.parameters.splice(i, 1);
             }
         }
+        // The native installer forwards only --name=value arguments, so recover bare --force from the Windows command line.
+        if (!options.force)
+        {
+            var marshal = require('_GenericMarshal');
+            var kernel = marshal.CreateNativeProxy('Kernel32.dll');
+            var shell = marshal.CreateNativeProxy('Shell32.dll');
+            kernel.CreateMethod('GetCommandLineW');
+            kernel.CreateMethod('LocalFree');
+            shell.CreateMethod('CommandLineToArgvW');
+            var argumentCount = marshal.CreateInteger();
+            var argumentsPointer = shell.CommandLineToArgvW(kernel.GetCommandLineW(), argumentCount);
+            if (argumentsPointer.Val == 0) { throw ('Cannot inspect installation arguments'); }
+            try
+            {
+                for (var argumentIndex = 1; argumentIndex < argumentCount.toBuffer().readUInt32LE(); ++argumentIndex)
+                {
+                    if (argumentsPointer.Deref(argumentIndex * marshal.PointerSize, marshal.PointerSize).Deref().Wide2UTF8 == '--force')
+                    {
+                        options.force = true;
+                    }
+                }
+            }
+            finally { if (kernel.LocalFree(argumentsPointer).Val != 0) { throw ('Cannot free installation arguments'); } }
+        }
     }
 
     // We're going to specify what folder the agent should be installed into

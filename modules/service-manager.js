@@ -722,6 +722,7 @@ function serviceManager()
                 catch (ancestorError)
                 {
                     if (!force) { throw ancestorError; }
+                    console.log('SECURITY WARNING: --force permits unsafe installation ancestor: ' + current);
                     safe = false;
                 }
                 current += (current.length > 3 ? '\\' : '') + parts[n];
@@ -2454,9 +2455,9 @@ function serviceManager()
             else
             {
                 installDirectory = this.installAclPath(options.installPath);
-                this.installAclCheckParents(installDirectory);
+                this.installAclCheckParents(installDirectory, options.force);
                 prepareFolders(installDirectory + '\\');
-                this.installAclCheckParents(installDirectory);
+                this.installAclCheckParents(installDirectory, options.force);
                 this.installAclProtect(installDirectory, true);
                 options.installPath = installDirectory + '\\';
                 if (/[\\/:]/.test(options.target)) { throw ('Invalid installation target'); }

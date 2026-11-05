@@ -67,7 +67,7 @@ try {
         [IO.File]::WriteAllBytes($file, [byte[]]@())
         Set-TestAcl $file 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)'
     }
-    $output = Invoke-Install $binary @('--meshServiceName=MeshAcl018', "--installPath=$destination", '--copy-msh')
+    $output = Invoke-Install $binary @('--meshServiceName=MeshAcl018', "--installPath=$destination", '--copy-msh=1')
     Assert ($output -notmatch '\[ERROR\]') 'Protected install failed'
     Assert-Protected $destination
     foreach ($extension in @('exe', 'msh', 'db', 'proxy')) { Assert-Protected (Join-Path $destination "MeshAgent.$extension") }
@@ -79,7 +79,7 @@ try {
     $qc = (& sc.exe qc MeshAcl018 | Out-String)
     Write-Host $qc.Trim()
     Assert ($qc -match 'WIN32_OWN_PROCESS' -and $qc -notmatch 'INTERACTIVE_PROCESS') 'Interactive service type remains'
-    $duplicate = Invoke-Install $binary @('--meshServiceName=MeshAcl018', "--installPath=$destination", '--copy-msh')
+    $duplicate = Invoke-Install $binary @('--meshServiceName=MeshAcl018', "--installPath=$destination", '--copy-msh=1')
     Assert ($duplicate -notmatch '\[ERROR\]') 'Duplicate install failed to replace the previous service'
     Assert ((Get-Service MeshAcl018).Status -eq 'Running') 'Replacement service did not start'
     Assert-Protected $destination
@@ -103,14 +103,30 @@ try {
     No-Service 'MeshAcl018Unsafe'
     $output = Invoke-Install $inPlaceBinary @('--meshServiceName=MeshAcl018Forced', '--_localService', '--force')
     Assert ($output -match 'SECURITY WARNING' -and $output -notmatch '\[ERROR\]') 'Forced install did not succeed with a warning'
+    Assert ($output -match [regex]::Escape($unsafe)) 'Force warning did not identify the unsafe ancestor'
     Assert ((Get-Acl -LiteralPath $inPlace).Sddl -eq $originalAcl) 'Forced install changed shared directory ACL'
     $forced = Get-CimInstance Win32_Service -Filter "Name='MeshAcl018Forced'"
     Assert ($null -ne $forced -and $forced.PathName -notmatch '--force') 'Force was persisted or service missing'
     $qc = (& sc.exe qc MeshAcl018Forced | Out-String)
     Write-Host $qc.Trim()
     Assert ($qc -match 'WIN32_OWN_PROCESS' -and $qc -notmatch 'INTERACTIVE_PROCESS') 'Forced service is interactive'
+    for ($n = 0; $n -lt 50 -and (Get-Service MeshAcl018Forced).Status -ne 'Running'; ++$n) { Start-Sleep -Milliseconds 100 }
+    $query = (& sc.exe query MeshAcl018Forced | Out-String)
+    Write-Host $query.Trim()
+    Assert ($query -match 'RUNNING') 'Forced in-place service did not start'
     Remove-TestService 'MeshAcl018Forced'
     Write-Host 'ACL_INPLACE_PASS'
+
+    $forcedDestination = Join-Path $unsafe 'copied'
+    $output = Invoke-Install $binary @('--meshServiceName=MeshAcl018Forced', "--installPath=$forcedDestination", '--copy-msh=1', '--force=1')
+    Assert ($output -match 'SECURITY WARNING' -and $output -match [regex]::Escape($unsafe) -and $output -notmatch '\[ERROR\]') 'Normalized force did not bypass the unsafe ancestor'
+    Assert-Protected $forcedDestination
+    Assert-Protected (Join-Path $forcedDestination 'MeshAgent.exe')
+    Assert-Protected (Join-Path $forcedDestination 'MeshAgent.msh')
+    $forced = Get-CimInstance Win32_Service -Filter "Name='MeshAcl018Forced'"
+    Assert ($null -ne $forced -and $forced.PathName -notmatch '--force') 'Normalized force was persisted or service missing'
+    Remove-TestService 'MeshAcl018Forced'
+    Write-Host 'ACL_FORCED_COPY_PASS'
 
     $failure = Join-Path $root 'failure'
     New-Item -ItemType Directory -Path $failure | Out-Null
