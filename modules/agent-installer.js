@@ -251,6 +251,17 @@ function installService(params)
         options.parameters.splice(i, 1);
         options.installInPlace = true;
     }
+    if (process.platform == 'win32')
+    {
+        for (i = options.parameters.length - 1; i >= 0; --i)
+        {
+            if (options.parameters[i] == '--force' || options.parameters[i] == '--force=1' || options.parameters[i] == '--force="1"')
+            {
+                options.force = true;
+                options.parameters.splice(i, 1);
+            }
+        }
+    }
 
     // We're going to specify what folder the agent should be installed into
     if (global._workingpath != null && global._workingpath != '' && global._workingpath != '/')
