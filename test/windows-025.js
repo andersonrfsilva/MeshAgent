@@ -148,7 +148,8 @@
         }
         assert(calls.http === 3 && calls.dns === 3 && calls.end === 3, 'enabled request counters');
         var nativeSource = fs.readFileSync(root + '/meshcore/agentcore.c').toString();
-        var callback = nativeSource.substring(nativeSource.indexOf('duk_ret_t MeshServer_ConnectEx_AutoProxy'), nativeSource.indexOf('void MeshServer_ConnectEx(MeshAgentHostContainer *agent)'));
+        var callbackStart = nativeSource.indexOf('duk_ret_t MeshServer_ConnectEx_AutoProxy');
+        var callback = nativeSource.substring(callbackStart, nativeSource.indexOf('void MeshServer_ConnectEx(MeshAgentHostContainer *agent)', callbackStart));
         assert(callback.indexOf('"WebProxy", NULL, 0) != 0') >= 0, 'in-flight explicit configuration guard');
         assert(callback.indexOf('"ignoreProxyFile", 15, NULL, 0) != 0') >= 0, 'in-flight ignoreProxyFile guard');
         assert(callback.indexOf('ILibSimpleDataStore_Cached') < 0, 'discovery never becomes explicit datastore value');
@@ -172,6 +173,29 @@
         assert(fixture.exports.ignoreProxy(null, 'ma-025-user-only.invalid'), 'interactive own user bypass');
         console.log('PASS interactive');
     }
+    function localPacTest() {
+        var requests = 0;
+        var server = require('http').createServer();
+        var timer = setTimeout(function () { console.log('FAIL local PAC timeout'); process._exit(1); }, 10000);
+        server.on('request', function (request, response) {
+            ++requests;
+            var body = 'function FindProxyForURL(url, host) { return "PROXY local.invalid:84"; }';
+            response.writeHead(200, {'cOnTeNt-TyPe': 'Application/X-NS-Proxy-Autoconfig; charset=UTF-8', 'Content-Length': body.length});
+            response.end(body);
+        });
+        server.listen(47325, '127.0.0.1');
+        var fixture = load({optin: true, dependencies: {'global-tunnel': {end: function () {}}},
+            resolve: function () { return ['127.0.0.1:' + server.address().port]; }});
+        fixture.exports.autoHelper('http://example.invalid').then(function (value) {
+            try {
+                assert(value === 'local.invalid:84' && requests === 1, 'local HTTP PAC request');
+                clearTimeout(timer);
+                console.log('PASS local PAC');
+                if (stage === 'all') { console.log('PASS 025'); }
+                process._exit(0);
+            } catch (e) { console.log(String(e)); process._exit(1); }
+        }, function () { console.log('FAIL local PAC discovery'); process._exit(1); });
+    }
     try {
         if (stage === 'system') { systemTest(); }
         else if (stage === 'interactive') { interactiveTest(); }
@@ -179,8 +203,7 @@
         else {
             if (stage === 'all' || stage === 'identity') { identityTests(); }
             if (stage === 'all' || stage === 'sources') { sourceTests(); }
-            if (stage === 'all' || stage === 'pac') { pacTests(); }
-            if (stage === 'all') { console.log('PASS 025'); }
+            if (stage === 'all' || stage === 'pac') { pacTests(); localPacTest(); return; }
         }
         process._exit(0);
     } catch (e) {
