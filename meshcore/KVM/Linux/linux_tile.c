@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 #include "linux_tile.h"
+#include "meshcore/KVM/kvm_crc.h"
 #include "meshcore/meshdefines.h"
 #include "microstack/ILibParsers.h"
 
@@ -142,31 +143,8 @@ void dump32bit (const XImage * input)
 // Really fast CRC-like method. Used for the KVM.
 int util_crc(int x, int y, long long bufferSize, void *desktop, long long desktopsize, int tilewidth, int tileheight)
 {
-    int hval = 0;
-    char *bp = NULL;
-    char *be = NULL;
-    int height = 0;
-
-    // Walked as bytes: the row stride is 3 bytes per pixel, so these 32 bit reads land on
-    // arbitrary addresses and must not be issued through an int* (SIGBUS on MIPS/ARMv5).
-    for (height = y; height < y + tileheight; height++) {
-    	bp = ((char *)desktop) + (3 * ((height * adjust_screen_size(SCREEN_WIDTH)) + x));
-    	be = ((char *)desktop) + (3 * ((height * adjust_screen_size(SCREEN_WIDTH)) + x + tilewidth));
-    	while ((bp + 4) <= be)
-		{
-			// hval *= 0x01000193;
-			hval += (hval << 1) + (hval << 4) + (hval << 7) + (hval << 8) + (hval << 24);
-			hval ^= (int)ILibUnaligned_Read32(bp);
-			bp += 4;
-		}
-
-    	if (be - bp >= 0) {
-    		hval += (hval << 1) + (hval << 4) + (hval << 7) + (hval << 8) + (hval << 24);
-    		hval ^= (int)ILibUnaligned_Read32(be - 3);
-    	}
-    }
-
-    return hval;
+    // Spans are checked against desktopsize inside the helper; 3 bytes per pixel.
+    return (int)kvm_crc_tile((const unsigned char *)desktop, desktopsize, adjust_screen_size(SCREEN_WIDTH), x, y, tilewidth, tileheight);
 }
 
 /******************************************************************************

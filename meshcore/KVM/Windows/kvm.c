@@ -24,6 +24,7 @@ limitations under the License.
 #include "input.h"
 #include <Winuser.h>
 
+#include "../kvm_input_bounds.h"
 #include "meshcore/meshdefines.h"
 #include "microstack/ILibParsers.h"
 #include "microstack/ILibAsyncSocket.h"
@@ -473,23 +474,20 @@ unsigned char g_blockinput = 0;
 // This method consumes a single command.
 int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHandler, void *reserved)
 {
-	unsigned short type, size;
+	unsigned short type;
+	int size;
 
-	// Decode the block header
-	if (blocklen < 4)
-		return 0;
+	// Validate the frame before any side effect or payload read
+	if (!kvm_input_frame(block, blocklen, &type, &size))
+		return size;
 
-	ILibRemoteLogging_printf(gKVMRemoteLogging, ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_2, "KVM [SLAVE]: Handle Input [Len = %d]", blocklen);
+	ILibRemoteLogging_printf(gKVMRemoteLogging, ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_2, "KVM [SLAVE]: Handle Input [Len = %d, type = %u, size = %d]", blocklen, type, size);
+
+	if (!kvm_input_payload_ok(type, size, block))
+		return size;
+
 	// KVMDEBUG("kvm_server_inputdata", blocklen);
 	CheckDesktopSwitch(0, writeHandler, reserved);
-
-	type = ntohs(((unsigned short *)(block))[0]);
-	size = ntohs(((unsigned short *)(block))[1]);
-
-	ILibRemoteLogging_printf(gKVMRemoteLogging, ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_2, "KVM [SLAVE]: Handle Input [Len = %d, type = %u, size = %u]", blocklen, type, size);
-
-	if (size > blocklen)
-		return 0;
 
 	// printf("INPUT: %d, %d\r\n", type, size);
 
@@ -852,7 +850,14 @@ DWORD WINAPI kvm_mainloopinput_ex(LPVOID Param)
 
 	while (!g_shutdown)
 	{
-		fSuccess = ReadFile(hStdIn, pchRequest2 + len, 30000 - len, &cbBytesRead, NULL);
+		int room = kvm_input_room(pchRequest2, len, (int)sizeof(pchRequest2));
+		if (room <= 0)
+		{
+			// Pending frame cannot complete within the buffer; end this input session.
+			g_shutdown = 1;
+			break;
+		}
+		fSuccess = ReadFile(hStdIn, pchRequest2 + len, room, &cbBytesRead, NULL);
 		if (!fSuccess || cbBytesRead == 0 || g_shutdown)
 		{
 			ILibRemoteLogging_printf(gKVMRemoteLogging, ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_1, "KVM [SLAVE]: fSuccess/%d  cbBytesRead/%d  g_shutdown/%d", fSuccess, cbBytesRead, g_shutdown);
@@ -861,17 +866,13 @@ DWORD WINAPI kvm_mainloopinput_ex(LPVOID Param)
 			break;
 		}
 		len += cbBytesRead;
-		ptr2 = 0;
+		ptr = 0;
 		while ((ptr2 = kvm_server_inputdata((char *)pchRequest2 + ptr, len - ptr, writeHandler, reserved)) != 0)
 		{
 			ptr += ptr2;
 		}
-		if (ptr == len)
-		{
-			len = 0;
-			ptr = 0;
-		}
-		// TODO: else move the reminder.
+		len = kvm_input_compact(pchRequest2, len, ptr);
+		ptr = 0;
 	}
 	ILibRemoteLogging_printf(gKVMRemoteLogging, ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_1, "KVM [SLAVE]: (mainloopinput) Exiting...");
 	ILibRemoteLogging_Destroy(gKVMRemoteLogging);
