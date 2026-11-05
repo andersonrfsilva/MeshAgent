@@ -2257,7 +2257,8 @@ duk_ret_t ILibDuktape_fs_rename(duk_context *ctx)
 	char *newPath = (char*)duk_require_string(ctx, 1);
 
 #ifdef WIN32
-	if (_wrename((LPCWSTR)ILibDuktape_String_UTF8ToWide(ctx, oldPath), (LPCWSTR)ILibDuktape_String_UTF8ToWide(ctx, newPath)) != 0)
+	// _wrename fails when the destination exists; replace it so staged updates can swap in. Same-volume only (no MOVEFILE_COPY_ALLOWED).
+	if (!MoveFileExW((LPCWSTR)ILibDuktape_String_UTF8ToWide(ctx, oldPath), (LPCWSTR)ILibDuktape_String_UTF8ToWide(ctx, newPath), MOVEFILE_REPLACE_EXISTING))
 #else
 	if (rename(oldPath, newPath) != 0)
 #endif
