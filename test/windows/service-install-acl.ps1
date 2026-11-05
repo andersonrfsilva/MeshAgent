@@ -80,7 +80,12 @@ try {
     Write-Host $qc.Trim()
     Assert ($qc -match 'WIN32_OWN_PROCESS' -and $qc -notmatch 'INTERACTIVE_PROCESS') 'Interactive service type remains'
     $duplicate = Invoke-Install $binary @('--meshServiceName=MeshAcl018', "--installPath=$destination", '--copy-msh')
-    Assert ($duplicate -match '\[ERROR\]') 'Duplicate install unexpectedly succeeded'
+    Assert ($duplicate -notmatch '\[ERROR\]') 'Duplicate install failed to replace the previous service'
+    Assert ((Get-Service MeshAcl018).Status -eq 'Running') 'Replacement service did not start'
+    Assert-Protected $destination
+    foreach ($file in (Get-ChildItem -LiteralPath $destination -File)) {
+        if ($file.Extension -in @('.exe', '.msh', '.db', '.proxy')) { Assert-Protected $file.FullName }
+    }
     Remove-TestService 'MeshAcl018'
     Write-Host 'ACL_PROTECTED_INSTALL_PASS'
 
