@@ -750,7 +750,7 @@ all: $(EXENAME) $(LIBNAME)
 
 # Native ASan/UBSan regression harness. Compiles its sources directly with the host compiler
 # and never reuses release objects. Later suites add their C files here and are called from main() in test_parsers.c.
-TEST_SOURCES = test/native/test_parsers.c test/native/test_datastore.c
+TEST_SOURCES = test/native/test_parsers.c test/native/test_datastore.c test/native/test_leftovers.c
 TEST_SOURCES += microstack/ILibAsyncServerSocket.c microstack/ILibAsyncSocket.c microstack/ILibAsyncUDPSocket.c microstack/ILibParsers.c microstack/ILibMulticastSocket.c
 TEST_SOURCES += microstack/ILibRemoteLogging.c microstack/ILibWebClient.c microstack/ILibWebServer.c microstack/ILibCrypto.c
 TEST_SOURCES += microstack/ILibWebRTC.c microstack/ILibSimpleDataStore.c microstack/ILibProcessPipe.c microstack/ILibIPAddressMonitor.c
