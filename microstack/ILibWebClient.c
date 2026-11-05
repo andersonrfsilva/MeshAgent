@@ -499,7 +499,7 @@ void ILibWebClient_DestroyWebClientDataObject(ILibWebClient_StateObject token)
 #ifndef MICROSTACK_NOTLS
 	if (wcdo->sniHost != NULL) { free(wcdo->sniHost); }
 #endif
-	ILibMemory_Free(wcdo);
+	free(wcdo);
 }
 
 //
@@ -1321,8 +1321,9 @@ void ILibWebClient_WebSocket_SetPingPongHandler(ILibWebClient_StateObject obj, I
 int ILibWebClient_ProcessWebSocketData(char* buffer, int offset, int length, ILibWebClientDataObject *wcdo, int *PAUSE)
 {
 	int x;
-	int i = offset + 2;
+	int i;
 	int plen;
+	size_t available;
 	unsigned short hdr;
 	char* maskingKey = NULL;
 	int FIN;
@@ -1339,7 +1340,14 @@ int ILibWebClient_ProcessWebSocketData(char* buffer, int offset, int length, ILi
 		ILibWebClient_Disconnect(wcdo);
 		return(length);
 	}
-	if (length < 2) { return(offset); } // We need at least 2 bytes to read enough of the headers to know how long the frame is
+	if (offset < 0 || offset > length)
+	{
+		ILibWebClient_Disconnect(wcdo);
+		return(length);
+	}
+	available = (size_t)length - (size_t)offset;
+	if (available < 2) { return(offset); } // We need at least 2 bytes to read enough of the headers to know how long the frame is
+	i = offset + 2;
 	state = (ILibWebClient_WebSocketState*)wr->Buffer[0];
 
 	hdr = ntohs(ILibUnaligned_Read16(buffer + offset));
@@ -1349,13 +1357,13 @@ int ILibWebClient_ProcessWebSocketData(char* buffer, int offset, int length, ILi
 	plen = (unsigned char)(hdr & WEBSOCKET_PLEN);
 	if (plen == 126)
 	{
-		if (length < 4) { return(offset); } // We need at least 4 bytes to read enough of the headers
+		if (available < 4) { return(offset); } // We need at least 4 bytes to read enough of the headers
 		plen = (unsigned short)ntohs(ILibUnaligned_Read16(buffer + offset + 2));
 		i += 2;
 	}
 	else if (plen == 127)
 	{
-		if (length < 10) 
+		if (available < 10)
 		{ 
 			return(offset); // We need at least 10 bytes to read enough of the headers
 		} 
@@ -1364,24 +1372,27 @@ int ILibWebClient_ProcessWebSocketData(char* buffer, int offset, int length, ILi
 			unsigned long long v;
 			memcpy(&v, buffer + offset + 2, sizeof(v));
 			v = ILibNTOHLL(v);
-			if(v > 0x7FFFFFFFUL)
+			if (v > 64ULL * 1024ULL * 1024ULL)
 			{
-				// this value is too big to store in a 32 bit signed variable, so disconnect the websocket.
+				// Frame is larger than the 64 MiB hard limit, so disconnect the websocket.
 				ILibWebClient_Disconnect(wcdo);
 				return(length);
 			}
 			else
 			{
-				// this value can be represented with a signed 32 bit variable
 				plen = (int)v;
 				i += 8;
 			}
 		}
 	}
 
-	if (length < (i + plen + ((unsigned char)(hdr & WEBSOCKET_MASK) != 0 ? 4 : 0)))
 	{
-		return(offset); // Don't have the entire packet
+		size_t maskBytes = (unsigned char)(hdr & WEBSOCKET_MASK) != 0 ? 4 : 0;
+		size_t remaining = available - (size_t)(i - offset); // The header bytes were verified above
+		if (remaining < maskBytes || remaining - maskBytes < (size_t)plen)
+		{
+			return(offset); // Don't have the entire packet
+		}
 	}
 
 	maskingKey = ((unsigned char)(hdr & WEBSOCKET_MASK) == 0) ? NULL : (buffer + i);
@@ -1419,21 +1430,41 @@ int ILibWebClient_ProcessWebSocketData(char* buffer, int offset, int length, ILi
 			}
 			else
 			{
-				if ((int64_t)state->WebSocketFragmentIndex + (int64_t)plen > (int64_t)state->WebSocketFragmentBufferSize)
+				size_t hardLimit = 64U * 1024U * 1024U;
+				size_t configuredMax = (size_t)state->WebSocketFragmentMaxBufferSize;
+				size_t maxBuf = configuredMax < hardLimit ? configuredMax : hardLimit;
+				size_t cap = state->WebSocketFragmentBufferSize > 0 ? (size_t)state->WebSocketFragmentBufferSize : 0;
+				size_t required;
+
+				if (state->WebSocketFragmentIndex < 0 || (size_t)state->WebSocketFragmentIndex > hardLimit)
+				{
+					ILibWebClient_Disconnect(wcdo);
+					return(length);
+				}
+				required = (size_t)state->WebSocketFragmentIndex + (size_t)plen; // Both operands are bounded by the hard limit
+				if (configuredMax > hardLimit && required > hardLimit)
+				{
+					// The assembled message would exceed the hard limit
+					ILibWebClient_Disconnect(wcdo);
+					return(length);
+				}
+
+				if (required > cap)
 				{
 					// Need to grow the buffer, up to the max buffer size the user specified
-					int newSize = state->WebSocketFragmentBufferSize;
-					while ((int64_t)newSize < (int64_t)state->WebSocketFragmentIndex + (int64_t)plen && newSize < state->WebSocketFragmentMaxBufferSize)
+					size_t newSize = cap;
+					if (newSize == 0) { newSize = maxBuf < 4096 ? maxBuf : 4096; }
+					while (newSize < required && newSize < maxBuf)
 					{
-						newSize = (newSize > state->WebSocketFragmentMaxBufferSize / 2) ? state->WebSocketFragmentMaxBufferSize : (newSize * 2);
+						newSize = (newSize > maxBuf / 2) ? maxBuf : (newSize * 2);
 					}
-					if (newSize != state->WebSocketFragmentBufferSize)
+					if (newSize != cap)
 					{
 						if ((state->WebSocketFragmentBuffer = (char*)realloc(state->WebSocketFragmentBuffer, newSize)) == NULL) { ILIBCRITICALEXIT(254); } // MS Static Analyser erroneously reports that this leaks the original memory block
-						state->WebSocketFragmentBufferSize = newSize;
+						state->WebSocketFragmentBufferSize = (int)newSize;
 					}
 
-					if ((int64_t)state->WebSocketFragmentIndex + (int64_t)plen > (int64_t)state->WebSocketFragmentBufferSize)
+					if (required > (size_t)state->WebSocketFragmentBufferSize)
 					{
 						// We are maxed out, so just send what we have as an unfinished fragment
 						state->WebSocketCouldNotAutoReassemble = 1; // Set this flag, becuase we can't reassemble, so our FIN flag will be different to reflect that
@@ -1446,7 +1477,7 @@ int ILibWebClient_ProcessWebSocketData(char* buffer, int offset, int length, ILi
 					}
 				}
 
-				if (plen > state->WebSocketFragmentBufferSize)
+				if ((size_t)plen > (size_t)state->WebSocketFragmentBufferSize)
 				{
 					// This frame by itself is larger than the reassembly buffer, so pass it up directly, without buffering it
 					tempBegin = 0;
@@ -1496,6 +1527,60 @@ int ILibWebClient_ProcessWebSocketData(char* buffer, int offset, int length, ILi
 
 	return(i + plen);
 }
+
+#ifdef ILIB_NATIVE_TESTS
+// Native test fixtures: build a bare WebSocket-mode data object whose cleanup state is inert (no socket)
+void* ILibWebClient_NativeTest_CreateWebSocket(ILibWebClient_OnResponse onResponse, int maxBuffer, int initialBufferSize, void *user)
+{
+	ILibWebClientDataObject *wcdo = (ILibWebClientDataObject*)ILibMemory_SmartAllocate(sizeof(ILibWebClientDataObject)); // Canary-valid, so Disconnect reaches its NULL-socket no-op
+	ILibWebRequest *wr = (ILibWebRequest*)calloc(1, sizeof(ILibWebRequest));
+	ILibWebClient_WebSocketState *state = (ILibWebClient_WebSocketState*)calloc(1, sizeof(ILibWebClient_WebSocketState));
+
+	wr->Buffer = (char**)calloc(1, sizeof(char*));
+	wr->Buffer[0] = (char*)state;
+	wr->OnResponse = onResponse;
+	wr->user1 = user;
+	state->WebSocketFragmentMaxBufferSize = maxBuffer;
+	state->WebSocketFragmentBufferSize = initialBufferSize;
+	if (initialBufferSize > 0) { state->WebSocketFragmentBuffer = (char*)calloc(1, (size_t)initialBufferSize); }
+	wcdo->RequestQueue = ILibQueue_Create();
+	ILibQueue_EnQueue(wcdo->RequestQueue, wr);
+	return(wcdo);
+}
+// Forces the reassembly state, as if earlier frames had already been buffered
+void ILibWebClient_NativeTest_SetFragmentState(void *obj, int index, int bufferSize)
+{
+	ILibWebRequest *wr = (ILibWebRequest*)ILibQueue_PeekQueue(((ILibWebClientDataObject*)obj)->RequestQueue);
+	ILibWebClient_WebSocketState *state = (ILibWebClient_WebSocketState*)wr->Buffer[0];
+
+	free(state->WebSocketFragmentBuffer);
+	state->WebSocketFragmentBuffer = bufferSize > 0 ? (char*)calloc(1, (size_t)bufferSize) : NULL;
+	state->WebSocketFragmentBufferSize = bufferSize;
+	state->WebSocketFragmentIndex = index;
+}
+int ILibWebClient_NativeTest_GetFragmentBufferSize(void *obj)
+{
+	ILibWebRequest *wr = (ILibWebRequest*)ILibQueue_PeekQueue(((ILibWebClientDataObject*)obj)->RequestQueue);
+	return(((ILibWebClient_WebSocketState*)wr->Buffer[0])->WebSocketFragmentBufferSize);
+}
+int ILibWebClient_NativeTest_ProcessWebSocketData(void *obj, char *buffer, int offset, int length)
+{
+	int pause = 0;
+	return(ILibWebClient_ProcessWebSocketData(buffer, offset, length, (ILibWebClientDataObject*)obj, &pause));
+}
+void ILibWebClient_NativeTest_DestroyWebSocket(void *obj)
+{
+	ILibWebClientDataObject *wcdo = (ILibWebClientDataObject*)obj;
+	ILibWebRequest *wr = (ILibWebRequest*)ILibQueue_DeQueue(wcdo->RequestQueue);
+
+	free(((ILibWebClient_WebSocketState*)wr->Buffer[0])->WebSocketFragmentBuffer);
+	free(wr->Buffer[0]);
+	free(wr->Buffer);
+	free(wr);
+	ILibQueue_Destroy(wcdo->RequestQueue);
+	ILibMemory_Free(wcdo);
+}
+#endif
 
 void ILibWebClient_OnWebSocketData(ILibAsyncSocket_SocketModule socketModule, char* buffer, int *p_beginPointer, int endPointer, ILibAsyncSocket_OnInterrupt* OnInterrupt, void **user, int *PAUSE)
 {

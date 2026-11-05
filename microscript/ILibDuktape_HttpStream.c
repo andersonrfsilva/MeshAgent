@@ -4308,6 +4308,7 @@ ILibTransport_DoneState ILibDuktape_httpStream_webSocket_EncodedWriteSink(ILibDu
 
 	if (!ILibMemory_CanaryOK(state)) { return(ILibTransport_DoneState_ERROR); }
 
+	if (bufferLen < 0) { return(ILibTransport_DoneState_ERROR); }
 	if (bufferLen < 2) 
 	{ 
 		// We need at least 2 bytes to read enough of the headers to know how long the frame is
@@ -4343,23 +4344,26 @@ ILibTransport_DoneState ILibDuktape_httpStream_webSocket_EncodedWriteSink(ILibDu
 		else
 		{
 			unsigned long long v = ILibNTOHLL(ILibUnaligned_Read64(buffer + 2));
-			if (v > 0x7FFFFFFFUL)
+			if (v > 64ULL * 1024ULL * 1024ULL)
 			{
-				// this value is too big to store in a 32 bit signed variable, so disconnect the websocket.
+				// Frame is larger than the 64 MiB hard limit, so disconnect the websocket.
 				return(ILibTransport_DoneState_ERROR);
 			}
 			else
 			{
-				// this value can be represented with a signed 32 bit variable
 				plen = (int)v;
 				i += 8;
 			}
 		}
 	}
 
-	if (bufferLen < (i + plen + ((unsigned char)(hdr & WEBSOCKET_MASK) != 0 ? 4 : 0)))
 	{
-		return(ILibDuktape_httpStream_webSocket_EncodedWriteSink_DispatchUnshift(stream, buffer, bufferLen)); // Don't have the entire packet
+		size_t maskBytes = (unsigned char)(hdr & WEBSOCKET_MASK) != 0 ? 4 : 0;
+		size_t remaining = (size_t)bufferLen - (size_t)i; // i <= bufferLen: header bytes were verified above
+		if (remaining < maskBytes || remaining - maskBytes < (size_t)plen)
+		{
+			return(ILibDuktape_httpStream_webSocket_EncodedWriteSink_DispatchUnshift(stream, buffer, bufferLen)); // Don't have the entire packet
+		}
 	}
 
 	maskingKey = ((unsigned char)(hdr & WEBSOCKET_MASK) == 0) ? NULL : (buffer + i);
@@ -4445,15 +4449,28 @@ ILibTransport_DoneState ILibDuktape_httpStream_webSocket_EncodedWriteSink(ILibDu
 		}
 		else
 		{
-			if (state->WebSocketFragmentIndex + plen >= state->WebSocketFragmentBufferSize)
+			size_t limit = 64U * 1024U * 1024U;
+			size_t cap = state->WebSocketFragmentBufferSize > 0 ? (size_t)state->WebSocketFragmentBufferSize : 0;
+			size_t required;
+
+			if (state->WebSocketFragmentIndex < 0 || (size_t)state->WebSocketFragmentIndex > limit || (size_t)plen > limit - (size_t)state->WebSocketFragmentIndex)
 			{
-				// Need to grow the buffer
-				if (state->WebSocketFragmentBufferSize == 0) { state->WebSocketFragmentBufferSize = 4096; }
-				state->WebSocketFragmentBufferSize = state->WebSocketFragmentBufferSize * 2;
-				if ((state->WebSocketFragmentBuffer = (char*)realloc(state->WebSocketFragmentBuffer, state->WebSocketFragmentBufferSize)) == NULL) { ILIBCRITICALEXIT(254); } // MS Static Analyser erroneously reports that this leaks the original memory block
+				return(ILibTransport_DoneState_ERROR); // Buffered message would exceed the hard limit
+			}
+			required = (size_t)state->WebSocketFragmentIndex + (size_t)plen;
+			if (cap < required)
+			{
+				// Need to grow the buffer, until the entire frame fits
+				if (cap == 0) { cap = 4096; }
+				while (cap < required)
+				{
+					cap = cap > limit / 2 ? limit : cap * 2;
+				}
+				if ((state->WebSocketFragmentBuffer = (char*)realloc(state->WebSocketFragmentBuffer, cap)) == NULL) { ILIBCRITICALEXIT(254); } // MS Static Analyser erroneously reports that this leaks the original memory block
+				state->WebSocketFragmentBufferSize = (int)cap;
 			}
 
-			memcpy_s(state->WebSocketFragmentBuffer + state->WebSocketFragmentIndex, state->WebSocketFragmentBufferSize - state->WebSocketFragmentIndex, buffer + i, plen);
+			if (plen > 0) { memcpy_s(state->WebSocketFragmentBuffer + state->WebSocketFragmentIndex, state->WebSocketFragmentBufferSize - state->WebSocketFragmentIndex, buffer + i, plen); }
 			state->WebSocketFragmentIndex += plen;
 
 			if (FIN != 0)
