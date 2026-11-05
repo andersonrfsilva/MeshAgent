@@ -440,17 +440,19 @@ duk_ret_t ILibDuktape_fs_readSync(duk_context *ctx)
 
 	duk_size_t bufferSize;
 	char *buffer = Duktape_GetBuffer(ctx, 1, &bufferSize);
-	int offset = narg > 2 ? Duktape_GetIntPropertyValue(ctx, 2, "offset", 0) : 0;
-	int length = narg > 2 ? Duktape_GetIntPropertyValue(ctx, 2, "length", (int)bufferSize) : (int)bufferSize;
+	int64_t offset = narg > 2 ? Duktape_GetInt64PropertyValue(ctx, 2, "offset", 0) : 0;
+	int64_t length;
 	int64_t position = narg > 2 ? Duktape_GetInt64PropertyValue(ctx, 2, "position", -1) : -1;
 	int bytesRead;
 	FILE *f = ILibDuktape_fs_getFilePtr(ctx, duk_require_int(ctx, 0));
 
-	if (length > (int)bufferSize) { return(ILibDuktape_Error(ctx, "fs.readSync(): Buffer of size: %llu bytes, but attempting to read %d bytes", (uint64_t)bufferSize, length)); }
+	if (offset < 0 || (uint64_t)offset > (uint64_t)bufferSize) { return(ILibDuktape_Error(ctx, "fs.readSync(): Invalid offset: %lld for Buffer of size: %llu bytes", (long long)offset, (uint64_t)bufferSize)); }
+	length = narg > 2 ? Duktape_GetInt64PropertyValue(ctx, 2, "length", (int64_t)(bufferSize - (duk_size_t)offset)) : (int64_t)(bufferSize - (duk_size_t)offset);
+	if (length < 0 || length > INT_MAX || (uint64_t)length > (uint64_t)bufferSize - (uint64_t)offset) { return(ILibDuktape_Error(ctx, "fs.readSync(): Buffer of size: %llu bytes, but attempting to read %lld bytes at offset %lld", (uint64_t)bufferSize, (long long)length, (long long)offset)); }
 	if (f != NULL)
 	{
 		if (position >= 0 && ILibDuktape_fs_seek64(f, position) != 0) { return(ILibDuktape_Error(ctx, "Unable to seek to Position")); }
-		bytesRead = (int)fread(buffer + offset, 1, length, f);
+		bytesRead = (int)fread(buffer + offset, 1, (size_t)length, f);
 		duk_push_int(ctx, bytesRead);
 		return 1;
 	}
@@ -468,14 +470,25 @@ duk_ret_t ILibDuktape_fs_read_readsetSink(duk_context *ctx)
 	
 	duk_size_t bufferLen;
 	char *buffer = Duktape_GetBufferPropertyEx(ctx, -1, "buffer", &bufferLen);
-	duk_size_t offset = (duk_size_t)Duktape_GetIntPropertyValue(ctx, -1, "offset", 0);
-	duk_size_t length = (duk_size_t)Duktape_GetIntPropertyValue(ctx, -1, "length", (int)bufferLen);
+	int64_t offset = Duktape_GetInt64PropertyValue(ctx, -1, "offset", 0);
+	int64_t length = 0;
+	int bytesRead = -1;
+	int status = EINVAL;
+
+	// Revalidate, since the options object is mutable between registration and execution
+	if (offset >= 0 && (uint64_t)offset <= (uint64_t)bufferLen)
+	{
+		length = Duktape_GetInt64PropertyValue(ctx, -1, "length", (int64_t)(bufferLen - (duk_size_t)offset));
+		if (length >= 0 && length <= INT_MAX && (uint64_t)length <= (uint64_t)bufferLen - (uint64_t)offset)
+		{
 #ifdef WIN32
-	int bytesRead = _read(fd, buffer + offset, (unsigned int)length);
+			bytesRead = _read(fd, buffer + offset, (unsigned int)length);
 #else
-	int bytesRead = read(fd, buffer + offset, length);
+			bytesRead = read(fd, buffer + offset, (size_t)length);
 #endif
-	int status = bytesRead < 0 ? errno : 0;
+			status = bytesRead < 0 ? errno : 0;
+		}
+	}
 
 	duk_get_prop_string(ctx, -1, "callback");				// [DescriptorEvents][pending][options][callback]
 	duk_eval_string(ctx, "require('fs');");						// ..............[pending][options][callback][this]
@@ -638,6 +651,8 @@ duk_ret_t ILibDuktape_fs_write(duk_context *ctx)
 		cbx++;
 	}
 	if (!duk_is_function(ctx, cbx)) { return(ILibDuktape_Error(ctx, "Invalid Parameters")); }
+	if (offset < 0 || (duk_size_t)offset > bufferLen) { return(ILibDuktape_Error(ctx, "fs.write(): Invalid offset")); }
+	if (length < 0 || (duk_size_t)length > bufferLen - (duk_size_t)offset) { return(ILibDuktape_Error(ctx, "fs.write(): Invalid length")); }
 
 #ifdef WIN32
 	HANDLE H = (HANDLE)(uintptr_t)duk_require_uint(ctx, 0);
@@ -890,6 +905,15 @@ duk_ret_t ILibDuktape_fs_read(duk_context *ctx)
 
 	// If we get here, we are going to do an actual read
 	if (!(duk_is_number(ctx, 0) && duk_is_object(ctx, 1) && duk_is_function(ctx, 2))) { return(ILibDuktape_Error(ctx, "Invalid Parameters")); }
+
+	// Validate the requested span before registering anything, or performing any I/O
+	duk_size_t bufferLen;
+	char *buffer = Duktape_GetBufferPropertyEx(ctx, 1, "buffer", &bufferLen);
+	int64_t offset = Duktape_GetInt64PropertyValue(ctx, 1, "offset", 0);
+	int64_t length;
+	if (offset < 0 || (uint64_t)offset > (uint64_t)bufferLen) { return(ILibDuktape_Error(ctx, "fs.read(): Invalid offset")); }
+	length = Duktape_GetInt64PropertyValue(ctx, 1, "length", (int64_t)(bufferLen - (duk_size_t)offset));
+	if (length < 0 || length > INT_MAX || (uint64_t)length > (uint64_t)bufferLen - (uint64_t)offset) { return(ILibDuktape_Error(ctx, "fs.read(): Invalid length")); }
 #ifdef WIN32
 	HANDLE H = (HANDLE)(uintptr_t)duk_require_uint(ctx, 0);
 	ILibDuktape_WindowsHandle_Data *data = NULL;
@@ -914,10 +938,6 @@ duk_ret_t ILibDuktape_fs_read(duk_context *ctx)
 #endif
 
 	// First, we'll attempt to read, and see if it completes or is pending
-	duk_size_t bufferLen;
-	char *buffer = Duktape_GetBufferPropertyEx(ctx, 1, "buffer", &bufferLen);
-	duk_size_t offset = (duk_size_t)Duktape_GetIntPropertyValue(ctx, 1, "offset", 0);
-	duk_size_t length = (duk_size_t)Duktape_GetIntPropertyValue(ctx, 1, "length", (int)bufferLen);
 	int64_t position = Duktape_GetInt64PropertyValue(ctx, 1, "position", -1);
 	if (position >= 0)
 	{
@@ -939,7 +959,7 @@ duk_ret_t ILibDuktape_fs_read(duk_context *ctx)
 	ILibChain_ReadEx2(duk_ctx_chain(ctx), data->H, &(data->p), data->buffer, (DWORD)data->bufferSize, ILibDuktape_fs_read_WindowsSink, data, "fs.read()");
 	return(0);
 #else
-	int bytesRead = read(fd, buffer + offset, length);
+	int bytesRead = read(fd, buffer + offset, (size_t)length);
 	if (bytesRead >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
 	{
 		// Completed
@@ -1007,8 +1027,18 @@ duk_ret_t ILibDuktape_fs_writeSync(duk_context *ctx)
 	FILE *f;
 	int bytesWritten;
 
-	if (nargs > 2) { buffer = buffer + duk_require_int(ctx, 2); }
-	if (nargs > 3) { length = (duk_size_t)duk_require_int(ctx, 3); }
+	int offset = nargs > 2 ? duk_require_int(ctx, 2) : 0;
+	duk_size_t bufferSize = length;
+
+	if (offset < 0 || (duk_size_t)offset > bufferSize) { return(ILibDuktape_Error(ctx, "fs.writeSync(): Invalid offset")); }
+	length = bufferSize - (duk_size_t)offset;
+	if (nargs > 3)
+	{
+		int len = duk_require_int(ctx, 3);
+		if (len < 0 || (duk_size_t)len > bufferSize - (duk_size_t)offset) { return(ILibDuktape_Error(ctx, "fs.writeSync(): Invalid length")); }
+		length = (duk_size_t)len;
+	}
+	buffer = buffer + offset;
 
 	f = ILibDuktape_fs_getFilePtr(ctx, duk_require_int(ctx, 0));
 	if (f != NULL)
