@@ -500,7 +500,7 @@ void ILibWebClient_DestroyWebClientDataObject(ILibWebClient_StateObject token)
 #ifndef MICROSTACK_NOTLS
 	if (wcdo->sniHost != NULL) { free(wcdo->sniHost); }
 #endif
-	free(wcdo);
+	ILibMemory_Free(wcdo);
 }
 
 //
