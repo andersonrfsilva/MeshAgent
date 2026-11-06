@@ -140,9 +140,9 @@ void GdiPlusFlat_Init()
 	BOOL _ok = InitCommonControlsEx(&icex);
 
 	char input[24] = { 0 };
-	_gdip = LoadLibraryExW(L"Gdiplus.dll", NULL, 0);
+	_gdip = LoadLibraryExW(L"Gdiplus.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
 	if (_gdip == NULL) { return; }
-	_shm = LoadLibraryExW(L"Shlwapi.dll", NULL, 0);
+	_shm = LoadLibraryExW(L"Shlwapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
 	if (_shm == NULL) { FreeLibrary(_gdip); _gdip = NULL; return; }
 
 	__GdipCreateBitmapFromStream = (_GdipCreateBitmapFromStream)GetProcAddress(_gdip, (LPCSTR)"GdipCreateBitmapFromStream");
@@ -439,6 +439,11 @@ duk_ret_t _start(duk_context *ctx)
 
 int wmain(int argc, char* wargv[])
 {
+	if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32))
+	{
+		fprintf(stderr, "Unable to restrict DLL search: %lu\n", GetLastError());
+		return 1;
+	}
 	size_t str2len = 0;// , proxylen = 0, taglen = 0;
 	ILib_DumpEnabledContext winException;
 	int retCode = 0;
