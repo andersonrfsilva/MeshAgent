@@ -1478,7 +1478,7 @@ duk_ret_t ILibDuktape_net_server_listen(duk_context *ctx)
 
 		SECURITY_ATTRIBUTES IPC_SA = { 0 };
 		SECURITY_ATTRIBUTES *pIPC_SA = &IPC_SA;
-		PACL IPC_ACL;
+		PACL IPC_ACL = NULL;
 		SECURITY_DESCRIPTOR IPC_SD;
 		EXPLICIT_ACCESS IPC_EA = { 0 };
 				

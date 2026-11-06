@@ -2038,7 +2038,7 @@ void* ILibDuktape_GlobalGenericCallback_Process(int numParms, ...)
 {
 	void *retVal = NULL;
 	PTRSIZE v;
-	Duktape_GlobalGeneric_Data *user;
+	Duktape_GlobalGeneric_Data *user = NULL;
 #ifdef WIN32
 	Duktape_GlobalGeneric_DispatcherData *windispatch = NULL;
 #endif
