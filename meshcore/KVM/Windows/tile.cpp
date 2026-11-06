@@ -65,6 +65,7 @@ extern tileInfo_t **tileInfo;
 // Used with setting up a GDI+ session.
 GdiplusStartupInput gdiplusStartupInput;
 ULONG_PTR gdiplusToken;
+static bool gdiplusAcquired = false;
 HDC hDesktopDC;
 HDC hCaptureDC;
 HBITMAP hCapturedBitmap;
@@ -602,7 +603,12 @@ BITMAPINFO get_bmp_info(int width, int height)
 
 short initialize_gdiplus()
 {
-	GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, NULL);
+	if (GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, NULL) != Ok)
+	{
+		gdiplusToken = 0;
+		return 0;
+	}
+	gdiplusAcquired = true;
 
 	TILE_WIDTH = 32;
 	TILE_HEIGHT = 32;
@@ -640,7 +646,12 @@ void teardown_gdiplus()
 	if (tilebuffer) free(tilebuffer);
 	tilebuffersize = 0;
 	tilebuffer = NULL;
-	GdiplusShutdown(gdiplusToken);
+	if (gdiplusAcquired)
+	{
+		GdiplusShutdown(gdiplusToken);
+		gdiplusAcquired = false;
+	}
+	gdiplusToken = 0;
 	// A bitmap selected into a DC cannot be deleted: restore the original first.
 	if (hCaptureDC != NULL && hOriginalBitmap != NULL) { SelectObject(hCaptureDC, hOriginalBitmap); }
 	hOriginalBitmap = NULL;

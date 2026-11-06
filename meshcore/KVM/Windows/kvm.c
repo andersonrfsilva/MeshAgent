@@ -18,6 +18,7 @@ limitations under the License.
 #pragma warning(disable : 4996)
 
 #include <stdio.h>
+#include <limits.h>
 #include "kvm.h"
 #include "tile.h"
 #include <signal.h>
@@ -128,10 +129,19 @@ int kvm_relay_restart(int paused, void *pipeMgr, char *exePath, ILibKVM_WriteHan
 
 HANDLE hStdOut = INVALID_HANDLE_VALUE;
 HANDLE hStdIn = INVALID_HANDLE_VALUE;
-int ThreadRunning = 0;
+LONG ThreadRunning = 0;
 int kvmConsoleMode = 0;
 
 ILibQueue gPendingPackets = NULL;
+static SRWLOCK kvmInputLock = SRWLOCK_INIT;
+static ILibQueue kvmInputQueue = NULL;
+static DWORD kvmRenderThread = 0;
+#ifndef KVM_LIFECYCLE_STAGE
+#define KVM_LIFECYCLE_STAGE(stage) 0
+#endif
+#ifndef KVM_ASSERT_RENDER
+#define KVM_ASSERT_RENDER() ((void)0)
+#endif
 
 ILibRemoteLogging gKVMRemoteLogging = NULL;
 #ifdef _WINSERVICE
@@ -150,19 +160,152 @@ void kvm_slave_OnRawForwardLog(ILibRemoteLogging sender, ILibRemoteLogging_Modul
 }
 #endif
 
-void kvm_setupSasPermissions()
+#include <sddl.h>
+
+typedef VOID(WINAPI * KVM_SendSas)(BOOL asUser);
+
+static void kvm_sasError(const char *operation, DWORD error)
 {
-	DWORD dw = 3;
+	char message[256];
+	sprintf_s(message, sizeof(message), "KVM SAS: %s failed (%lu)", operation, (unsigned long)error);
+	OutputDebugStringA(message);
+	ILibRemoteLogging_printf(gKVMRemoteLogging, ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_1, "%s", message);
+}
+
+static DWORD kvm_sendSas(KVM_SendSas sas)
+{
+	SECURITY_ATTRIBUTES attributes = { sizeof(SECURITY_ATTRIBUTES), NULL, FALSE };
+	HANDLE mutex = NULL;
 	HKEY key = NULL;
+	BYTE empty = 0;
+	BYTE *original = NULL;
+	DWORD originalType = 0, originalSize = 0, size, currentType, currentValue;
+	DWORD temporary = 3, result = ERROR_SUCCESS, waitResult;
+	LSTATUS status;
+	BOOL existed = FALSE, locked = FALSE;
+	const char *operation = "mutex security descriptor";
 
-	KVMDEBUG("kvm_setupSasPermissions", 0);
-
-	// SoftwareSASGeneration
-	if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", 0, KEY_ALL_ACCESS, &key) == ERROR_SUCCESS)
+	if (!ConvertStringSecurityDescriptorToSecurityDescriptorA("D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &attributes.lpSecurityDescriptor, NULL))
 	{
-		RegSetValueEx(key, "SoftwareSASGeneration", 0, REG_DWORD, (BYTE *)&dw, 4);
-		RegCloseKey(key);
+		result = GetLastError();
+		goto cleanup;
 	}
+	operation = "CreateMutex";
+	mutex = CreateMutexA(&attributes, FALSE, "Global\\MeshAgentSoftwareSASGeneration");
+	if (mutex == NULL)
+	{
+		result = GetLastError();
+		goto cleanup;
+	}
+	operation = "WaitForSingleObject";
+	waitResult = WaitForSingleObject(mutex, INFINITE);
+	if (waitResult != WAIT_OBJECT_0 && waitResult != WAIT_ABANDONED)
+	{
+		result = waitResult == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+		goto cleanup;
+	}
+	locked = TRUE;
+	if (waitResult == WAIT_ABANDONED)
+	{
+		// A terminated owner may have left a temporary policy; its original value is unrecoverable.
+		kvm_sasError("previous operation abandoned; policy restoration unknown", ERROR_ABANDONED_WAIT_0);
+	}
+
+	operation = "open policy";
+	result = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+	if (result != ERROR_SUCCESS) { goto cleanup; }
+	// SoftwareSASGeneration
+	operation = "snapshot policy";
+	result = RegQueryValueExW(key, L"SoftwareSASGeneration", NULL, &originalType, NULL, &originalSize);
+	if (result == ERROR_SUCCESS)
+	{
+		existed = TRUE;
+		if (originalSize != 0)
+		{
+			original = (BYTE *)malloc(originalSize);
+			if (original == NULL)
+			{
+				result = ERROR_NOT_ENOUGH_MEMORY;
+				goto cleanup;
+			}
+		}
+		size = originalSize;
+		result = RegQueryValueExW(key, L"SoftwareSASGeneration", NULL, &originalType, original == NULL ? &empty : original, &size);
+		if (result != ERROR_SUCCESS) { goto cleanup; }
+		originalSize = size;
+	}
+	else if (result == ERROR_FILE_NOT_FOUND)
+	{
+		result = ERROR_SUCCESS;
+	}
+	else
+	{
+		goto cleanup;
+	}
+
+	if (existed && originalType == REG_DWORD && originalSize == sizeof(DWORD))
+	{
+		memcpy(&currentValue, original, sizeof(currentValue));
+		if (currentValue == 1 || currentValue == 3)
+		{
+			sas(FALSE);
+			goto cleanup;
+		}
+	}
+	operation = "set temporary policy";
+	result = RegSetValueExW(key, L"SoftwareSASGeneration", 0, REG_DWORD, (const BYTE *)&temporary, sizeof(temporary));
+	if (result != ERROR_SUCCESS) { goto cleanup; }
+	sas(FALSE);
+
+	// Do not overwrite an external policy change during SendSAS.
+	operation = "check policy before restoration";
+	size = sizeof(currentValue);
+	result = RegQueryValueExW(key, L"SoftwareSASGeneration", NULL, &currentType, (BYTE *)&currentValue, &size);
+	if (result == ERROR_FILE_NOT_FOUND || result == ERROR_MORE_DATA ||
+		(result == ERROR_SUCCESS && (currentType != REG_DWORD || size != sizeof(currentValue) || currentValue != temporary)))
+	{
+		operation = "restore policy: external change conflict";
+		result = ERROR_REVISION_MISMATCH;
+		goto cleanup;
+	}
+	if (result != ERROR_SUCCESS) { goto cleanup; }
+	operation = "restore policy";
+	if (existed)
+	{
+		result = RegSetValueExW(key, L"SoftwareSASGeneration", 0, originalType, original == NULL ? &empty : original, originalSize);
+	}
+	else
+	{
+		result = RegDeleteValueW(key, L"SoftwareSASGeneration");
+	}
+
+cleanup:
+	if (result != ERROR_SUCCESS) { kvm_sasError(operation, result); }
+	free(original);
+	if (key != NULL && (status = RegCloseKey(key)) != ERROR_SUCCESS)
+	{
+		kvm_sasError("RegCloseKey", status);
+		if (result == ERROR_SUCCESS) { result = status; }
+	}
+	if (locked && !ReleaseMutex(mutex))
+	{
+		status = GetLastError();
+		kvm_sasError("ReleaseMutex", status);
+		if (result == ERROR_SUCCESS) { result = status; }
+	}
+	if (mutex != NULL && !CloseHandle(mutex))
+	{
+		status = GetLastError();
+		kvm_sasError("CloseHandle", status);
+		if (result == ERROR_SUCCESS) { result = status; }
+	}
+	if (attributes.lpSecurityDescriptor != NULL && LocalFree(attributes.lpSecurityDescriptor) != NULL)
+	{
+		status = GetLastError();
+		kvm_sasError("LocalFree", status);
+		if (result == ERROR_SUCCESS) { result = status; }
+	}
+	return result;
 }
 
 // Emulate the CTRL-ALT-DEL (Should work on WinXP, not on Vista & Win7)
@@ -170,8 +313,8 @@ DWORD WINAPI kvm_ctrlaltdel(LPVOID Param)
 {
 	UNREFERENCED_PARAMETER(Param);
 	KVMDEBUG("kvm_ctrlaltdel", (int)(uintptr_t)Param);
-	typedef VOID(WINAPI * SendSas)(BOOL asUser);
-	SendSas sas;
+	KVM_SendSas sas;
+	DWORD result = ERROR_SUCCESS;
 
 	// Perform new method (Vista & Win7)
 	HMODULE m = LoadLibraryExA("sas.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -185,15 +328,29 @@ DWORD WINAPI kvm_ctrlaltdel(LPVOID Param)
 	}
 	if (m != NULL)
 	{
-		sas = (SendSas)GetProcAddress(m, "SendSAS");
+		sas = (KVM_SendSas)GetProcAddress(m, "SendSAS");
 		if (sas != NULL)
 		{
-			kvm_setupSasPermissions();
-			sas(FALSE);
+			result = kvm_sendSas(sas);
 		}
-		FreeLibrary(m);
+		else
+		{
+			result = GetLastError();
+			kvm_sasError("GetProcAddress(SendSAS)", result);
+		}
+		if (!FreeLibrary(m))
+		{
+			DWORD error = GetLastError();
+			kvm_sasError("FreeLibrary(sas.dll)", error);
+			if (result == ERROR_SUCCESS) { result = error; }
+		}
 	}
-	return 0;
+	else
+	{
+		result = GetLastError();
+		kvm_sasError("LoadLibrary(sas.dll)", result);
+	}
+	return result;
 }
 
 BOOL CALLBACK DisplayInfoEnumProc(HMONITOR hMonitor, HDC hdcMonitor, LPRECT lprcMonitor, LPARAM dwData)
@@ -472,10 +629,11 @@ unsigned char g_blockinput = 0;
 
 // Feed network data into the KVM. Return the number of bytes consumed.
 // This method consumes a single command.
-int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHandler, void *reserved)
+static int kvm_server_executeinput(char *block, int blocklen, ILibKVM_WriteHandler writeHandler, void *reserved)
 {
 	unsigned short type;
 	int size;
+	KVM_ASSERT_RENDER();
 
 	// Validate the frame before any side effect or payload read
 	if (!kvm_input_frame(block, blocklen, &type, &size))
@@ -549,6 +707,7 @@ int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHa
 
 		if (size == 10 || size == 12)
 		{
+			if (SCREEN_WIDTH <= 0 || SCREEN_HEIGHT <= 0 || VSCREEN_WIDTH <= 0 || VSCREEN_HEIGHT <= 0 || SCALING_FACTOR <= 0) { break; }
 			gRemoteMouseMoved = 1;
 
 			// Get positions and scale correctly
@@ -659,6 +818,7 @@ int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHa
 	case MNG_KVM_TOUCH:
 	{
 		int r = 0;
+		if (SCREEN_WIDTH <= 0 || SCREEN_HEIGHT <= 0 || VSCREEN_WIDTH <= 0 || VSCREEN_HEIGHT <= 0 || SCALING_FACTOR <= 0) { break; }
 
 		if (block[4] == 1) // Version 1 touch structure (Very simple)
 		{
@@ -724,6 +884,42 @@ typedef struct kvm_data_handler
 	char buffer[];
 } kvm_data_handler;
 
+int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHandler, void *reserved)
+{
+	unsigned short type;
+	int size;
+	kvm_data_handler *request;
+	if (!kvm_input_frame(block, blocklen, &type, &size)) { return size; }
+	if (!kvm_input_payload_ok(type, size, block)) { return size; }
+	AcquireSRWLockExclusive(&kvmInputLock);
+	if (kvmInputQueue != NULL && g_shutdown == 0)
+	{
+		request = (kvm_data_handler *)ILibMemory_Allocate(sizeof(kvm_data_handler) + size, 0, NULL, NULL);
+		request->handler = writeHandler;
+		request->reserved = reserved;
+		request->len = size;
+		memcpy(request->buffer, block, size);
+		ILibQueue_EnQueue(kvmInputQueue, request);
+	}
+	ReleaseSRWLockExclusive(&kvmInputLock);
+	return size;
+}
+
+static void kvm_drain_input(int execute)
+{
+	kvm_data_handler *request;
+	for (;;)
+	{
+		AcquireSRWLockExclusive(&kvmInputLock);
+		request = kvmInputQueue == NULL ? NULL : ILibQueue_DeQueue(kvmInputQueue);
+		ReleaseSRWLockExclusive(&kvmInputLock);
+		if (request == NULL) { break; }
+		// Only the render owner reads dimensions or changes the tile grid.
+		if (execute && !g_shutdown) { kvm_server_executeinput(request->buffer, request->len, request->handler, request->reserved); }
+		ILibMemory_Free(request);
+	}
+}
+
 // Feed network data into the KVM. Return the number of bytes consumed.
 // This method consumes as many input commands as it can.
 int kvm_relay_feeddata(char *buf, int len, ILibKVM_WriteHandler writeHandler, void *reserved)
@@ -780,6 +976,7 @@ void kvm_server_SetResolution(ILibKVM_WriteHandler writeHandler, void *reserved)
 {
 	char buffer[8];
 	int row, col;
+	KVM_ASSERT_RENDER();
 
 	KVMDEBUG("kvm_server_SetResolution", 0);
 
@@ -875,8 +1072,6 @@ DWORD WINAPI kvm_mainloopinput_ex(LPVOID Param)
 		ptr = 0;
 	}
 	ILibRemoteLogging_printf(gKVMRemoteLogging, ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_1, "KVM [SLAVE]: (mainloopinput) Exiting...");
-	ILibRemoteLogging_Destroy(gKVMRemoteLogging);
-	gKVMRemoteLogging = NULL;
 
 	KVMDEBUG("kvm_mainloopinput / end", (int)GetCurrentThreadId());
 
@@ -907,7 +1102,7 @@ DWORD WINAPI kvm_mainloopinput(LPVOID Param)
 #endif
 
 // This is the main KVM pooling loop. It will look at the display and see if any changes occur. [Runs as daemon if Windows Service]
-DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
+static DWORD kvm_server_mainloop_owned(LPVOID parm, int ownsGuard)
 {
 	// long cur_timestamp = 0;
 	// long prev_timestamp = 0;
@@ -924,9 +1119,26 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 	long mouseMove[3] = {0, 0, 0};
 	int sentHideCursor = 0;
 	long long captureFailedSince = 0;
+	HANDLE inputThread = NULL;
+	int cursorsAcquired = 0;
+	int gdiAttempted = 0;
+
+	if (!ownsGuard && InterlockedCompareExchange(&ThreadRunning, 1, 0) != 0)
+	{
+		free(parm);
+		return 0;
+	}
+	kvmRenderThread = GetCurrentThreadId();
+	g_shutdown = 0;
+	AcquireSRWLockExclusive(&kvmInputLock);
+	kvmInputQueue = ILibQueue_Create();
+	ReleaseSRWLockExclusive(&kvmInputLock);
 
 	gPendingPackets = ILibQueue_Create();
+	if (KVM_LIFECYCLE_STAGE(1)) { goto cleanup; }
 	KVM_InitMouseCursors(gPendingPackets);
+	cursorsAcquired = 1;
+	if (KVM_LIFECYCLE_STAGE(2)) { goto cleanup; }
 
 #ifdef _WINSERVICE
 	if (!kvmConsoleMode)
@@ -936,17 +1148,8 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 		ILibRemoteLogging_printf(gKVMRemoteLogging, ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_1, "KVM [SLAVE]: Child Processing Running...");
 	}
 #endif
+	if (KVM_LIFECYCLE_STAGE(3)) { goto cleanup; }
 
-	// This basic lock will prevent 2 thread from running at the same time. Gives time for the first one to fully exit.
-	while (ThreadRunning != 0 && height < 200)
-	{
-		height++;
-		Sleep(50);
-	}
-	if (height >= 200 && ThreadRunning != 0)
-		return 0;
-	ThreadRunning = 1;
-	g_shutdown = 0;
 
 	g_pause = 0;
 	g_remotepause = ((int *)&(((void **)parm)[2]))[0];
@@ -963,6 +1166,7 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 
 	KVMDEBUG("kvm_server_mainloop / start2", (int)GetCurrentThreadId());
 
+	gdiAttempted = 1;
 	if (!initialize_gdiplus())
 	{
 #ifdef _WINSERVICE
@@ -972,8 +1176,9 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 		}
 #endif
 		KVMDEBUG("kvm_server_mainloop / initialize_gdiplus failed", (int)GetCurrentThreadId());
-		return 0;
+		goto cleanup;
 	}
+	if (KVM_LIFECYCLE_STAGE(4)) { goto cleanup; }
 #ifdef _WINSERVICE
 	if (!kvmConsoleMode)
 	{
@@ -981,15 +1186,17 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 	}
 #endif
 	kvm_server_SetResolution(writeHandler, reserved);
+	if (KVM_LIFECYCLE_STAGE(5)) { goto cleanup; }
 
 #ifdef _WINSERVICE
 	if (!kvmConsoleMode)
 	{
 		g_shutdown = 0;
-		kvmthread = CreateThread(NULL, 0, kvm_mainloopinput, parm, 0, 0);
-		CloseHandle(kvmthread);
+		inputThread = CreateThread(NULL, 0, kvm_mainloopinput, parm, 0, 0);
+		if (inputThread == NULL) { goto cleanup; }
 	}
 #endif
+	if (KVM_LIFECYCLE_STAGE(6)) { goto cleanup; }
 
 	// Set all CRCs to 0xFF
 	for (row = 0; row < TILE_HEIGHT_COUNT; row++)
@@ -1009,6 +1216,8 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 	// Loop and send only when a tile changes.
 	while (!g_shutdown)
 	{
+		KVM_ASSERT_RENDER();
+		kvm_drain_input(1);
 		KVMDEBUG("kvm_server_mainloop / loop1", (int)GetCurrentThreadId());
 
 		// Reset all the flags to TILE_TODO
@@ -1208,6 +1417,20 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 	KVMDEBUG("kvm_server_mainloop / end3", (int)GetCurrentThreadId());
 	KVMDEBUG("kvm_server_mainloop / end2", (int)GetCurrentThreadId());
 
+cleanup:
+	g_shutdown = 1;
+	if (inputThread != NULL)
+	{
+		// Cancellation wakes a worker blocked in synchronous pipe input.
+		while (WaitForSingleObject(inputThread, 50) == WAIT_TIMEOUT) { CancelSynchronousIo(inputThread); }
+		CloseHandle(inputThread);
+	}
+	kvm_drain_input(0);
+	AcquireSRWLockExclusive(&kvmInputLock);
+	ILibQueue_Destroy(kvmInputQueue);
+	kvmInputQueue = NULL;
+	ReleaseSRWLockExclusive(&kvmInputLock);
+	KVM_ASSERT_RENDER();
 	if (tileInfo != NULL)
 	{
 		for (row = 0; row < TILE_HEIGHT_COUNT; row++)
@@ -1216,11 +1439,11 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 		tileInfo = NULL;
 	}
 	KVMDEBUG("kvm_server_mainloop / end1", (int)GetCurrentThreadId());
-	teardown_gdiplus();
+	if (gdiAttempted) { teardown_gdiplus(); }
 
 	KVMDEBUG("kvm_server_mainloop / end", (int)GetCurrentThreadId());
 
-	KVM_UnInitMouseCursors();
+	if (cursorsAcquired) { KVM_UnInitMouseCursors(); }
 
 	while ((tmoBuffer = ILibQueue_DeQueue(gPendingPackets)) != NULL)
 	{
@@ -1230,9 +1453,26 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 
 	ILibRemoteLogging_printf(gKVMRemoteLogging, ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_1, "KVM [SLAVE]: Process Exiting...");
 
-	ThreadRunning = 0;
+	gPendingPackets = NULL;
+	if (gKVMRemoteLogging != NULL)
+	{
+		ILibRemoteLogging_Destroy(gKVMRemoteLogging);
+		gKVMRemoteLogging = NULL;
+	}
+	kvmRenderThread = 0;
+	InterlockedExchange(&ThreadRunning, 0);
 	free(parm);
 	return 0;
+}
+
+DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
+{
+	return kvm_server_mainloop_owned(parm, 0);
+}
+
+static DWORD WINAPI kvm_console_mainloop(LPVOID parm)
+{
+	return kvm_server_mainloop_owned(parm, 1);
 }
 
 DWORD WINAPI kvm_server_mainloop(LPVOID parm)
@@ -1270,93 +1510,161 @@ DWORD WINAPI kvm_server_mainloop(LPVOID parm)
 }
 
 #ifdef _WINSERVICE
+// Reviewed memory bound for corrupt or hostile child frames, including jumbo headers.
+#define KVM_MAX_RELAY_FRAME (256 * 1024 * 1024)
+
+typedef struct KVMRelaySession
+{
+	ILibKVM_WriteHandler writeHandler;
+	void *reserved;
+	void *pipeMgr;
+	char *exePath;
+	int timerPending;
+	int retries;
+} KVMRelaySession;
+
+// Ownership passes between the child exit callback and the retry timer.
+static KVMRelaySession *kvmRelaySession;
+static void kvm_relay_Retry(void *user);
+
+static void kvm_relay_FreeSession(void *user)
+{
+	KVMRelaySession *session = (KVMRelaySession *)user;
+	if (kvmRelaySession == session)
+	{
+		kvmRelaySession = NULL;
+	}
+	free(session);
+}
+
+static void kvm_relay_Close(KVMRelaySession *session)
+{
+	if (kvmRelaySession != session) { return; }
+	kvmRelaySession = NULL;
+	g_shutdown = 1;
+	if (gChildProcess != NULL)
+	{
+		ILibProcessPipe_Process child = gChildProcess;
+		gChildProcess = NULL;
+		ILibProcessPipe_Process_SoftKill(child);
+	}
+	session->writeHandler(NULL, 0, session->reserved);
+}
+
+static void kvm_relay_ScheduleRetry(KVMRelaySession *session)
+{
+	if (kvmRelaySession != session || g_shutdown != 0)
+	{
+		kvm_relay_FreeSession(session);
+		return;
+	}
+	if (session->retries == 4)
+	{
+		kvm_relay_Close(session);
+		kvm_relay_FreeSession(session);
+		return;
+	}
+	++session->retries;
+	g_restartcount = session->retries;
+	session->timerPending = 1;
+	ILibLifeTime_AddEx(ILibGetBaseTimer(gILibChain), session, 500 << (session->retries - 1), kvm_relay_Retry, kvm_relay_FreeSession);
+}
+
+static void kvm_relay_Retry(void *user)
+{
+	KVMRelaySession *session = (KVMRelaySession *)user;
+	session->timerPending = 0;
+	if (kvmRelaySession != session || g_shutdown != 0)
+	{
+		kvm_relay_FreeSession(session);
+		return;
+	}
+	if (!kvm_relay_restart(1, session->pipeMgr, session->exePath, session->writeHandler, session->reserved))
+	{
+		kvm_relay_ScheduleRetry(session);
+	}
+}
+
 void kvm_relay_ExitHandler(ILibProcessPipe_Process sender, int exitCode, void *user)
 {
-	ILibKVM_WriteHandler writeHandler = (ILibKVM_WriteHandler)((void **)user)[0];
-	void *reserved = ((void **)user)[1];
-	void *pipeMgr = ((void **)user)[2];
-	char *exePath = (char *)((void **)user)[3];
-
-	ILibRemoteLogging_printf(ILibChainGetLogger(gILibChain), ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_1, "Agent KVM: KVM Child Process(%d) [EXITED]", g_slavekvm);
+	KVMRelaySession *session = (KVMRelaySession *)user;
 	UNREFERENCED_PARAMETER(exitCode);
-	UNREFERENCED_PARAMETER(sender);
-
-	if (g_restartcount < 4 && g_shutdown == 0)
+	if (kvmRelaySession == session && gChildProcess == sender)
 	{
-		kvm_relay_restart(1, pipeMgr, exePath, writeHandler, reserved);
+		gChildProcess = NULL;
+		g_slavekvm = 0;
 	}
-	else
-	{
-		ILibRemoteLogging_printf(ILibChainGetLogger(gILibChain), ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_1, "Agent KVM: g_restartcount = %d, aborting", g_restartcount);
-		writeHandler(NULL, 0, reserved);
-	}
+	kvm_relay_ScheduleRetry(session);
 }
 
 void kvm_relay_StdOutHandler(ILibProcessPipe_Process sender, char *buffer, size_t bufferLen, size_t *bytesConsumed, void *user)
 {
-	unsigned short size = 0;
+	KVMRelaySession *session = (KVMRelaySession *)user;
+	unsigned short command, length;
+	unsigned int payload;
+	size_t total;
 	UNREFERENCED_PARAMETER(sender);
-	ILibKVM_WriteHandler writeHandler = (ILibKVM_WriteHandler)((void **)user)[0];
-	void *reserved = ((void **)user)[1];
-
-	if (bufferLen > 4)
-	{
-		if (ntohs(((unsigned short *)(buffer))[0]) > 1000)
-		{
-			KVMDEBUG2("Invalid KVM Command received: %u", ntohs(((unsigned short *)(buffer))[0]));
-		}
-		if (ntohs(((unsigned short *)(buffer))[0]) == (unsigned short)MNG_JUMBO)
-		{
-			if (bufferLen > 8)
-			{
-				if (bufferLen >= (size_t)(8 + (int)ntohl(((unsigned int *)(buffer))[1])))
-				{
-					*bytesConsumed = 8 + (int)ntohl(((unsigned int *)(buffer))[1]);
-					KVMDEBUG2("Jumbo Packet received of size: %llu (bufferLen=%llu)", *bytesConsumed, bufferLen);
-
-					writeHandler(buffer, (int)*bytesConsumed, reserved);
-					return;
-				}
-			}
-			KVMDEBUG2("Accumulate => JUMBO: [%llu bytes] bufferLen=%llu ", (size_t)(8 + (int)ntohl(((unsigned int *)(buffer))[1])), bufferLen);
-		}
-		else
-		{
-			size = ntohs(((unsigned short *)(buffer))[1]);
-			if (size <= bufferLen)
-			{
-				KVMDEBUG2("KVM Command: [%u: %llu bytes]", ntohs(((unsigned short *)(buffer))[0]), size);
-				*bytesConsumed = size;
-				writeHandler(buffer, size, reserved);
-				return;
-			}
-			KVMDEBUG2("Accumulate => KVM Command: [%u: %d bytes] bufferLen=%llu ", ntohs(((unsigned short *)(buffer))[0]), bufferLen);
-		}
-	}
 	*bytesConsumed = 0;
-}
-void kvm_relay_StdErrHandler(ILibProcessPipe_Process sender, char *buffer, size_t bufferLen, size_t *bytesConsumed, void *user)
-{
-	KVMDebugLog *log = (KVMDebugLog *)buffer;
-
-	UNREFERENCED_PARAMETER(sender);
-	UNREFERENCED_PARAMETER(user);
-
-	if (bufferLen < sizeof(KVMDebugLog) || bufferLen < log->length)
+	if (kvmRelaySession != session)
 	{
-		*bytesConsumed = 0;
+		*bytesConsumed = bufferLen;
 		return;
 	}
+	if (bufferLen < 4) { return; }
+	memcpy(&command, buffer, sizeof(command));
+	memcpy(&length, buffer + 2, sizeof(length));
+	command = ntohs(command);
+	length = ntohs(length);
+	if (length < 4) { goto malformed; }
+	total = length;
+	if (command == (unsigned short)MNG_JUMBO)
+	{
+		if (length != 8) { goto malformed; }
+		if (bufferLen < 8) { return; }
+		memcpy(&payload, buffer + 4, sizeof(payload));
+		payload = ntohl(payload);
+		if ((size_t)payload > (size_t)-1 - 8) { goto malformed; }
+		total = (size_t)payload + 8;
+		if (total > KVM_MAX_RELAY_FRAME || total > INT_MAX) { goto malformed; }
+	}
+	if (bufferLen < total) { return; }
+	*bytesConsumed = total;
+	session->writeHandler(buffer, (int)total, session->reserved);
+	return;
+
+malformed:
+	*bytesConsumed = bufferLen;
+	kvm_relay_Close(session);
+}
+
+void kvm_relay_StdErrHandler(ILibProcessPipe_Process sender, char *buffer, size_t bufferLen, size_t *bytesConsumed, void *user)
+{
+	KVMRelaySession *session = (KVMRelaySession *)user;
+	KVMDebugLog *log = (KVMDebugLog *)buffer;
+	UNREFERENCED_PARAMETER(sender);
+	*bytesConsumed = 0;
+	if (kvmRelaySession != session)
+	{
+		*bytesConsumed = bufferLen;
+		return;
+	}
+	if (bufferLen < sizeof(KVMDebugLog)) { return; }
+	if (log->length < sizeof(KVMDebugLog))
+	{
+		*bytesConsumed = bufferLen;
+		kvm_relay_Close(session);
+		return;
+	}
+	if (bufferLen < log->length) { return; }
 	*bytesConsumed = log->length;
-	// ILibRemoteLogging_printf(ILibChainGetLogger(gILibChain), (ILibRemoteLogging_Modules)log->logType, (ILibRemoteLogging_Flags)log->logFlags, "%s", log->logData);
-	ILibRemoteLogging_printf(ILibChainGetLogger(gILibChain), ILibRemoteLogging_Modules_Microstack_Generic, (ILibRemoteLogging_Flags)log->logFlags, "%s", log->logData);
+	ILibRemoteLogging_printf(ILibChainGetLogger(gILibChain), ILibRemoteLogging_Modules_Microstack_Generic, (ILibRemoteLogging_Flags)log->logFlags, "%.*s", (int)(log->length - sizeof(KVMDebugLog)), log->logData);
 }
 
 int kvm_relay_restart(int paused, void *pipeMgr, char *exePath, ILibKVM_WriteHandler writeHandler, void *reserved)
 {
 	char *parms0[] = {exePath, "-kvm0", g_ILibCrashDump_path != NULL ? "-coredump" : NULL, NULL, NULL};
 	char *parms1[] = {exePath, "-kvm1", g_ILibCrashDump_path != NULL ? "-coredump" : NULL, NULL, NULL};
-	void **user = (void **)ILibMemory_Allocate(4 * sizeof(void *), 0, NULL, NULL);
+	KVMRelaySession *user = kvmRelaySession;
 
 	if (parms0[2] == NULL)
 	{
@@ -1369,16 +1677,12 @@ int kvm_relay_restart(int paused, void *pipeMgr, char *exePath, ILibKVM_WriteHan
 		parms1[3] = (gRemoteMouseRenderDefault != 0 ? "-remotecursor" : NULL);
 	}
 
-	user[0] = writeHandler;
-	user[1] = reserved;
-	user[2] = pipeMgr;
-	user[3] = exePath;
+	UNREFERENCED_PARAMETER(writeHandler);
+	UNREFERENCED_PARAMETER(reserved);
+	if (user == NULL || g_shutdown != 0) { return 0; }
 
 	KVMDEBUG("kvm_relay_restart / start", paused);
 
-	// If we are re-launching the child process, wait a bit. The computer may be switching desktop, etc.
-	if (paused == 0)
-		Sleep(500);
 	if (gProcessSpawnType == ILibProcessPipe_SpawnTypes_SPECIFIED_USER && gProcessTSID < 0)
 	{
 		gProcessSpawnType = ILibProcessPipe_SpawnTypes_USER;
@@ -1387,6 +1691,7 @@ int kvm_relay_restart(int paused, void *pipeMgr, char *exePath, ILibKVM_WriteHan
 	ILibRemoteLogging_printf(ILibChainGetLogger(gILibChain), ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_1, "KVM [Master]: Spawning Slave as %s", gProcessSpawnType == ILibProcessPipe_SpawnTypes_USER ? "USER" : "WIN_LOGON");
 	gChildProcess = ILibProcessPipe_Manager_SpawnProcessEx3(pipeMgr, exePath, paused == 0 ? parms0 : parms1, gProcessSpawnType, (void *)(ULONG_PTR)gProcessTSID, 0);
 	gProcessSpawnType = (gProcessSpawnType == ILibProcessPipe_SpawnTypes_SPECIFIED_USER || gProcessSpawnType == ILibProcessPipe_SpawnTypes_USER) ? ILibProcessPipe_SpawnTypes_WINLOGON : (gProcessTSID < 0 ? ILibProcessPipe_SpawnTypes_USER : ILibProcessPipe_SpawnTypes_SPECIFIED_USER);
+	if (gChildProcess == NULL) { return 0; }
 
 	g_slavekvm = ILibProcessPipe_Process_GetPID(gChildProcess);
 	char tmp[255];
@@ -1411,16 +1716,33 @@ int kvm_relay_setup(char *exePath, void *processPipeMgr, ILibKVM_WriteHandler wr
 	if (processPipeMgr != NULL)
 	{
 #ifdef _WINSERVICE
-		if (ThreadRunning == 1 && g_shutdown == 0)
+		if (kvmRelaySession != NULL || InterlockedCompareExchange(&ThreadRunning, 0, 0) != 0)
 		{
 			KVMDEBUG("kvm_relay_setup() session already exists", 0);
 			return 0;
 		}
+		size_t pathLength = strlen(exePath) + 1;
+		KVMRelaySession *session = (KVMRelaySession *)malloc(sizeof(KVMRelaySession) + pathLength);
+		if (session == NULL) { return 0; }
+		memset(session, 0, sizeof(KVMRelaySession));
+		session->writeHandler = writeHandler;
+		session->reserved = reserved;
+		session->pipeMgr = processPipeMgr;
+		session->exePath = (char *)(session + 1);
+		memcpy(session->exePath, exePath, pathLength);
+		kvmRelaySession = session;
+		g_shutdown = 0;
 		g_restartcount = 0;
 		gProcessSpawnType = ILibProcessPipe_SpawnTypes_SPECIFIED_USER;
 		gProcessTSID = tsid;
 		KVMDEBUG("kvm_relay_setup() session starting", 0);
-		return kvm_relay_restart(1, processPipeMgr, exePath, writeHandler, reserved);
+		if (!kvm_relay_restart(1, processPipeMgr, session->exePath, writeHandler, reserved))
+		{
+			g_shutdown = 1;
+			kvm_relay_FreeSession(session);
+			return 0;
+		}
+		return 1;
 #else
 		return (0);
 #endif
@@ -1428,23 +1750,26 @@ int kvm_relay_setup(char *exePath, void *processPipeMgr, ILibKVM_WriteHandler wr
 	else
 	{
 		// if (kvmthread != NULL && g_shutdown == 0) return 0;
-		void **parms = (void **)ILibMemory_Allocate((2 * sizeof(void *)) + sizeof(int), 0, NULL, NULL);
+#ifdef _WINSERVICE
+		if (kvmRelaySession != NULL) { return 0; }
+#endif
+		if (InterlockedCompareExchange(&ThreadRunning, 1, 0) != 0) { return 0; }
+		void **parms = (void **)ILibMemory_Allocate((3 * sizeof(void *)) + sizeof(int), 0, NULL, NULL);
+		memset(parms, 0, (3 * sizeof(void *)) + sizeof(int));
 		parms[0] = writeHandler;
 		parms[1] = reserved;
 		((int *)(&parms[2]))[0] = 1;
 		kvmConsoleMode = 1;
 
-		if (ThreadRunning == 1 && g_shutdown == 0)
+		kvmthread = CreateThread(NULL, 0, kvm_console_mainloop, (void *)parms, 0, 0);
+		if (kvmthread == NULL)
 		{
-			KVMDEBUG("kvm_relay_setup() session already exists", 0);
-			free(parms);
+			ILibMemory_Free(parms);
+			InterlockedExchange(&ThreadRunning, 0);
 			return 0;
 		}
-		kvmthread = CreateThread(NULL, 0, kvm_server_mainloop, (void *)parms, 0, 0);
-		if (kvmthread != 0)
-		{
-			CloseHandle(kvmthread);
-		}
+		CloseHandle(kvmthread);
+		kvmthread = NULL;
 		return 1;
 	}
 }
@@ -1465,6 +1790,14 @@ void kvm_cleanup()
 	// ILIBMESSAGE("KVMBREAK-CLEAN\r\n");
 	KVMDEBUG("kvm_cleanup", 0);
 	g_shutdown = 1;
+#ifdef _WINSERVICE
+	KVMRelaySession *session = kvmRelaySession;
+	kvmRelaySession = NULL;
+	if (session != NULL && session->timerPending)
+	{
+		ILibLifeTime_Remove(ILibGetBaseTimer(gILibChain), session);
+	}
+#endif
 	if (gChildProcess != NULL)
 	{
 		ILibRemoteLogging_printf(ILibChainGetLogger(gILibChain), ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_1, "KVM.c/kvm_cleanup: Attempting to kill child process");
