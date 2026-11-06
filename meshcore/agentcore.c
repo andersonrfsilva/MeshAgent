@@ -2914,32 +2914,28 @@ void MeshServer_selfupdate_continue(MeshAgentHostContainer *agent)
 	}
 	else
 	{
-		WCHAR w_meshservicename[4096] = { 0 };
-		WCHAR w_updatefile[4096] = { 0 };
-		WCHAR w_exepath[4096] = { 0 };
-
-		WCHAR parms[65535] = { 0 };
+		duk_idx_t top = duk_get_top(agent->meshCoreCtx);
 		char *updatefile = MeshAgent_MakeAbsolutePathEx(agent->exePath, ".update.exe", 0);
-		WCHAR cmd[MAX_PATH] = { 0 };
-		WCHAR env[MAX_PATH] = { 0 };
-		size_t envlen = sizeof(env);
-		if (_wgetenv_s(&envlen, env, MAX_PATH, L"windir") == 0)
+		duk_push_string(agent->meshCoreCtx, updatefile);
+		if (duk_peval_string(agent->meshCoreCtx, "require('windows-service-update').start") == 0)
 		{
-			ILibUTF8ToWideEx(agent->meshServiceName, (int)strnlen_s(agent->meshServiceName, 255), w_meshservicename, 4096);
-			ILibUTF8ToWideEx(updatefile, (int)strnlen_s(updatefile, 4096), w_updatefile, 4096);
-			ILibUTF8ToWideEx(agent->exePath, (int)strnlen_s(agent->exePath, 4096), w_exepath, 4096);
-
-			swprintf_s(cmd, MAX_PATH, L"%s\\system32\\cmd.exe", env);
-			// get-ciminstance win32_service -filter "Name='this.name'" | Invoke-CimMethod -Name StopService & get-ciminstance win32_service -filter "Name='this.name'" | Invoke-CimMethod -Name StartService
-			swprintf_s(parms, 65535, L"/C net stop \"%s\" & \"%s\" -b64exec %s \"%s\" & copy \"%s\" \"%s\" & net start \"%s\" & erase \"%s\"",
-				w_meshservicename,
-				w_updatefile, L"dHJ5CnsKICAgIHZhciBzZXJ2aWNlTG9jYXRpb24gPSBwcm9jZXNzLmFyZ3YucG9wKCkudG9Mb3dlckNhc2UoKTsKICAgIHJlcXVpcmUoJ3Byb2Nlc3MtbWFuYWdlcicpLmVudW1lcmF0ZVByb2Nlc3NlcygpLnRoZW4oZnVuY3Rpb24gKHByb2MpCiAgICB7CiAgICAgICAgZm9yICh2YXIgcCBpbiBwcm9jKQogICAgICAgIHsKICAgICAgICAgICAgaWYgKHByb2NbcF0ucGF0aCAmJiAocHJvY1twXS5wYXRoLnRvTG93ZXJDYXNlKCkgPT0gc2VydmljZUxvY2F0aW9uKSkKICAgICAgICAgICAgewogICAgICAgICAgICAgICAgcHJvY2Vzcy5raWxsKHByb2NbcF0ucGlkKTsKICAgICAgICAgICAgfQogICAgICAgIH0KICAgICAgICBwcm9jZXNzLmV4aXQoKTsKICAgIH0pOwp9CmNhdGNoIChlKQp7CiAgICBwcm9jZXNzLmV4aXQoKTsKfQ==", w_exepath,
-				w_updatefile, w_exepath, w_meshservicename, w_updatefile);
-
-			ILIBLOGMESSAGEX("SelfUpdate -> Updating and restarting service...");
-			_wexecve(cmd, (WCHAR*[]) { L"cmd", parms, NULL }, NULL);
+			duk_push_string(agent->meshCoreCtx, agent->meshServiceName);
+			duk_dup(agent->meshCoreCtx, top);
+			duk_push_string(agent->meshCoreCtx, agent->exePath);
+			if (duk_pcall(agent->meshCoreCtx, 3) == 0)
+			{
+				ILIBLOGMESSAGEX("SelfUpdate -> Updating and restarting service...");
+			}
+			else
+			{
+				ILIBLOGMESSAGEX("SelfUpdate -> FAILED: %s", duk_safe_to_string(agent->meshCoreCtx, -1));
+			}
 		}
-		ILIBLOGMESSAGEX("SelfUpdate -> FAILED");
+		else
+		{
+			ILIBLOGMESSAGEX("SelfUpdate -> FAILED: %s", duk_safe_to_string(agent->meshCoreCtx, -1));
+		}
+		duk_set_top(agent->meshCoreCtx, top);
 		return;
 	}
 #else
@@ -5701,6 +5697,9 @@ int MeshAgent_AgentMode(MeshAgentHostContainer *agentHost, int paramLen, char **
 #endif
 
 		// Delete the mesh agent update file if there is one
+#ifdef WIN32
+		if (agentHost->JSRunningAsService == 0)
+#endif
 		util_deletefile(filePath);
 
 		// If there is a ".corereset" file, delete the core and remove the file.

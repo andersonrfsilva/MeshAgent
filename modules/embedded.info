@@ -4,12 +4,14 @@ _agentStatus.js
 agent-installer.js
 child-container.js
 clipboard.js
+code-utils.js
 crc32-stream.js
 daemon.js
 file-search.js
 heci.js
 http-digest.js
 identifiers.js
+ipc-frames.js
 kvm-helper.js
 lib-finder.js
 linux-acpi.js
@@ -53,5 +55,6 @@ win-tasks.js
 win-userconsent.js
 win-utils.js
 win-wmi.js
+windows-service-update.js
 zip-reader.js
 zip-writer.js
