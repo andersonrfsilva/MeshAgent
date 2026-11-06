@@ -5061,7 +5061,7 @@ struct ILibXMLNode *ILibParseXML(char *buffer, size_t offset, size_t length)
 	// Even though "technically" the first character of an XML document must be <
 	// we're going to be nice, and not enforce that
 	//
-	while (buffer[offset]!='<' && length>0)
+	while (length>0 && buffer[offset]!='<')
 	{
 		++offset;
 		--length;
@@ -5094,11 +5094,19 @@ struct ILibXMLNode *ILibParseXML(char *buffer, size_t offset, size_t length)
 				// XML Comment, find where it ends
 				//
 				CommentIndex = 3;
-				while (field->data+CommentIndex < buffer+offset+length && memcmp(field->data+CommentIndex,"-->",3)!=0)
+				while ((size_t)((buffer+offset+length) - (field->data+CommentIndex)) >= 3 && memcmp(field->data+CommentIndex,"-->",3)!=0)
 				{
 					++CommentIndex;
 				}
-				CommentEnd = field->data + CommentIndex;
+				if ((size_t)((buffer+offset+length) - (field->data+CommentIndex)) < 3)
+				{
+					// Unterminated comment, the rest of the input is consumed
+					CommentEnd = buffer + offset + length;
+				}
+				else
+				{
+					CommentEnd = field->data + CommentIndex;
+				}
 				field = field->NextResult;
 				continue;
 			}
