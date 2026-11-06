@@ -971,6 +971,14 @@ __EXPORT_TYPE void ILibSimpleDataStore_UnLock(ILibSimpleDataStore dataStore)
 	ILibHashtable_UnLock(root->keyTable);
 }
 
+#ifdef ILIB_NATIVE_TESTS
+static int ILibSimpleDataStore_CompactFailAfter = -1;
+void ILibSimpleDataStore_TestCompactFailAfter(int entries)
+{
+	ILibSimpleDataStore_CompactFailAfter = entries;
+}
+#endif
+
 // Called by the compaction method, for each key in the enumeration we write the key/value to the temporary data store
 void ILibSimpleDataStore_Compact_EnumerateSink(ILibHashtable sender, void *Key1, char* Key2, int Key2Len, void *Data, void *user)
 {
@@ -994,6 +1002,9 @@ void ILibSimpleDataStore_Compact_EnumerateSink(ILibHashtable sender, void *Key1,
 			Key2Len -= 1;
 		}
 	}
+#ifdef ILIB_NATIVE_TESTS
+	if (ILibSimpleDataStore_CompactFailAfter == 0) { root->error = 1; return; }
+#endif
 	offset = ILibSimpleDataStore_WriteRecord(compacted, Key2, Key2Len, NULL, entry->valueLength, entry->valueHash);
 	if (offset == 0) { root->error = 1; return; }
 	while (bytesLeft > 0)
@@ -1026,6 +1037,9 @@ void ILibSimpleDataStore_Compact_EnumerateSink(ILibHashtable sender, void *Key1,
 	}
 	
 	if (root->error == 0) { entry->valueOffset = offset; }
+#ifdef ILIB_NATIVE_TESTS
+	if (root->error == 0 && ILibSimpleDataStore_CompactFailAfter > 0) { --ILibSimpleDataStore_CompactFailAfter; }
+#endif
 }
 
 // Used to help with key enumeration
@@ -1126,6 +1140,23 @@ __EXPORT_TYPE int ILibSimpleDataStore_Compact(ILibSimpleDataStore dataStore)
 
 		// We then open the newly compacted data store
 		if ((root->dataFile = ILibSimpleDataStore_OpenFile(root->filePath)) != NULL) { root->fileSize = ILibSimpleDataStore_GetPosition(root->dataFile); } else { retVal = 1; }
+#ifndef WIN32
+		if (retVal != 0 && root->dataFile != NULL)
+		{
+			root->dirtySize = 0;
+			ILibSimpleDataStore_RebuildKeyTable(root);
+			remove(tmp);
+		}
+#endif
+	}
+	else
+	{
+		retVal = 1;
+		fclose(compacted);
+		remove(tmp);
+		clearerr(root->dataFile);
+		root->dirtySize = 0;
+		ILibSimpleDataStore_RebuildKeyTable(root);
 	}
 	else
 	{

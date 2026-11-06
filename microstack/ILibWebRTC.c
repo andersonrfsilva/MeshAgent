@@ -7697,21 +7697,23 @@ int ILibTURN_CreateXORMappedAddress(struct sockaddr_in6 *endpoint, char* buffer,
 	case AF_INET6:
 	{
 		unsigned char addr[16];
+		unsigned char localAddress[16];
+		memcpy(localAddress, endpoint->sin6_addr.s6_addr, sizeof(localAddress));
 		unsigned char material[16];
 		((unsigned int*)material)[0] = 0x2112A442;
 		memcpy_s(material + 4, sizeof(material) - 4, transactionID, 12);
 
 		if (htonl(16) == /* DISABLES CODE */ (16))
 		{
-			for (i = 0; i < 16; ++i) { endpoint->sin6_addr.s6_addr[i] = endpoint->sin6_addr.s6_addr[i] ^ material[i]; }
+			for (i = 0; i < 16; ++i) { localAddress[i] = localAddress[i] ^ material[i]; }
 		}
 		else
 		{
-			for (i = 0; i < 16; ++i) { addr[i] = endpoint->sin6_addr.s6_addr[15 - i] ^ material[i]; }
-			for (i = 0; i < 16; ++i) { endpoint->sin6_addr.s6_addr[15 - i] = addr[i]; }
+			for (i = 0; i < 16; ++i) { addr[i] = localAddress[15 - i] ^ material[i]; }
+			for (i = 0; i < 16; ++i) { localAddress[15 - i] = addr[i]; }
 		}
 
-		memcpy_s(buffer + 4, 16, endpoint->sin6_addr.s6_addr, 16);
+		memcpy_s(buffer + 4, 16, localAddress, 16);
 		retVal = 20;
 	}
 		break;

@@ -29,6 +29,15 @@ if (process.platform == 'linux' || process.platform == 'darwin' || process.platf
     //
     function findPath(app)
     {
+        if (process.platform == 'linux')
+        {
+            var direct = require('child_process').execFile('/usr/bin/whereis', ['whereis', app]);
+            direct.stdout.str = '';
+            direct.stdout.on('data', function (chunk) { this.str += chunk.toString(); });
+            direct.waitExit();
+            var paths = direct.stdout.str.trim().split(/\s+/);
+            return paths.length > 1 ? paths[1] : null;
+        }
         var child = require('child_process').execFile('/bin/sh', ['sh']);
         child.stdout.str = '';
         child.stdout.on('data', function (chunk) { this.str += chunk.toString(); });
@@ -345,11 +354,22 @@ if (process.platform == 'linux' && !require('linux-dbus').hasService)
 {
     require('linux-dbus').hasService = function hasService(name)
     {
-        var child = require('child_process').execFile('/bin/sh', ['sh']);
-        child.stderr.str = ''; child.stderr.on('data', function (c) { this.str += c.toString(); });
-        child.stdout.str = ''; child.stdout.on('data', function (c) { this.str += c.toString(); });
-        child.stdin.write('cat /usr/share/dbus-1/services/*.service | grep "' + name + '" | awk -F= \'{ if( $2=="' + name + '" ) { print $2; } }\'\nexit\n');
-        child.waitExit();
-        return (child.stdout.str.trim() != '');
+        var fs = require('fs');
+        var directory = '/usr/share/dbus-1/services';
+        var files;
+        try { files = fs.readdirSync(directory); } catch (e) { return false; }
+        for (var i = 0; i < files.length; ++i)
+        {
+            if (!/\.service$/.test(files[i])) { continue; }
+            var lines;
+            try { lines = fs.readFileSync(directory + '/' + files[i]).toString().split(/\r?\n/); }
+            catch (e) { continue; }
+            for (var j = 0; j < lines.length; ++j)
+            {
+                var equals = lines[j].indexOf('=');
+                if (equals >= 0 && lines[j].substring(equals + 1) === name) { return true; }
+            }
+        }
+        return false;
     };
 }
