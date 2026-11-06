@@ -97,6 +97,7 @@ TEST(test_xml_malformed)
 
 void test_webrtc_parse(void);
 void test_serverid(void);
+void test_control_bounds(void);
 
 int main(void)
 {
@@ -109,6 +110,7 @@ int main(void)
 	test_webrtc_parse();
 	test_websocket();
 	test_serverid();
+	test_control_bounds();
 
 	if (failures != 0) { printf("%d check(s) failed\n", failures); }
 	return failures == 0 ? 0 : 1;
