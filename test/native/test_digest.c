@@ -10,8 +10,8 @@
 // Real functions under test; the first two are not declared in ILibWebServer.h
 int ILibWebServer_Digest_IsCorrectRealmAndNonce(struct ILibWebServer_Session *session, char* realm, int realmLen);
 void ILibWebServer_Digest_CalculateNonce(struct ILibWebServer_Session *session, long long expiration, char* buffer);
-ILibWebServer_Session* ILibWebServer_NativeTest_CreateSession(const char* method, const char* authorization);
-void ILibWebServer_NativeTest_DestroySession(ILibWebServer_Session* session);
+ILibWebServer_Session* ILibWebServer_NativeTest_CreateDigestSession(const char* method, const char* authorization);
+void ILibWebServer_NativeTest_DestroyDigestSession(ILibWebServer_Session* session);
 
 #define DIGEST_REALM "native-test-realm"
 #define DIGEST_USER "alice"
@@ -26,7 +26,7 @@ static void digest_fixture(char* nonce, char* opaque)
 	long long expiration = ILibGetUptime() + 3600000LL;
 
 	memset(&fake, 0, sizeof(fake));
-	fake.Parent = NULL; // Must match the Parent set by ILibWebServer_NativeTest_CreateSession
+	fake.Parent = NULL; // Must match the Parent set by ILibWebServer_NativeTest_CreateDigestSession
 	ILibWebServer_Digest_CalculateNonce(&fake, expiration, nonce);
 	nonce[32] = 0;
 	util_tohex((char*)&expiration, 8, opaque);
@@ -56,7 +56,7 @@ static ILibWebServer_Session* digest_session(const char* nonce, int nonceLen, co
 	if (nonce != NULL) { n += snprintf(header + n, sizeof(header) - n, ", nonce=\"%.*s\"", nonceLen, nonce); }
 	if (response != NULL) { n += snprintf(header + n, sizeof(header) - n, ", response=\"%.*s\"", responseLen, response); }
 	snprintf(header + n, sizeof(header) - n, ", opaque=\"%s\"", opaque);
-	return ILibWebServer_NativeTest_CreateSession(DIGEST_METHOD, header);
+	return ILibWebServer_NativeTest_CreateDigestSession(DIGEST_METHOD, header);
 }
 
 // Builds a value of the requested length from the valid one: truncated, or padded with 'x'
@@ -80,7 +80,7 @@ TEST(test_digest_nonce_lengths)
 		resize_value(nonce, lengths[i], value);
 		s = digest_session(value, lengths[i], "x", 1, opaque);
 		CHECK_INT(ILibWebServer_Digest_IsCorrectRealmAndNonce(s, DIGEST_REALM, (int)strlen(DIGEST_REALM)), lengths[i] == 32 ? 1 : 0);
-		ILibWebServer_NativeTest_DestroySession(s);
+		ILibWebServer_NativeTest_DestroyDigestSession(s);
 	}
 }
 
@@ -95,12 +95,12 @@ TEST(test_digest_nonce_wrong_byte_and_missing)
 	value[31] = value[31] == 'a' ? 'b' : 'a';
 	s = digest_session(value, 32, "x", 1, opaque);
 	CHECK_INT(ILibWebServer_Digest_IsCorrectRealmAndNonce(s, DIGEST_REALM, (int)strlen(DIGEST_REALM)), 0);
-	ILibWebServer_NativeTest_DestroySession(s);
+	ILibWebServer_NativeTest_DestroyDigestSession(s);
 
 	// Missing nonce token: must reject, not read an uninitialised length or NULL pointer
 	s = digest_session(NULL, 0, "x", 1, opaque);
 	CHECK_INT(ILibWebServer_Digest_IsCorrectRealmAndNonce(s, DIGEST_REALM, (int)strlen(DIGEST_REALM)), 0);
-	ILibWebServer_NativeTest_DestroySession(s);
+	ILibWebServer_NativeTest_DestroyDigestSession(s);
 }
 
 TEST(test_digest_response_lengths)
@@ -119,7 +119,7 @@ TEST(test_digest_response_lengths)
 		// Populate the digest table the way the server does before validating the password
 		CHECK_INT(ILibWebServer_Digest_IsCorrectRealmAndNonce(s, DIGEST_REALM, (int)strlen(DIGEST_REALM)), 1);
 		CHECK_INT(ILibWebServer_Digest_ValidatePassword(s, DIGEST_PASSWORD, (int)strlen(DIGEST_PASSWORD)), lengths[i] == 32 ? 1 : 0);
-		ILibWebServer_NativeTest_DestroySession(s);
+		ILibWebServer_NativeTest_DestroyDigestSession(s);
 	}
 }
 
@@ -136,12 +136,12 @@ TEST(test_digest_response_wrong_byte_and_missing)
 	s = digest_session(nonce, 32, value, 32, opaque);
 	CHECK_INT(ILibWebServer_Digest_IsCorrectRealmAndNonce(s, DIGEST_REALM, (int)strlen(DIGEST_REALM)), 1);
 	CHECK_INT(ILibWebServer_Digest_ValidatePassword(s, DIGEST_PASSWORD, (int)strlen(DIGEST_PASSWORD)), 0);
-	ILibWebServer_NativeTest_DestroySession(s);
+	ILibWebServer_NativeTest_DestroyDigestSession(s);
 
 	s = digest_session(nonce, 32, NULL, 0, opaque);
 	CHECK_INT(ILibWebServer_Digest_IsCorrectRealmAndNonce(s, DIGEST_REALM, (int)strlen(DIGEST_REALM)), 1);
 	CHECK_INT(ILibWebServer_Digest_ValidatePassword(s, DIGEST_PASSWORD, (int)strlen(DIGEST_PASSWORD)), 0);
-	ILibWebServer_NativeTest_DestroySession(s);
+	ILibWebServer_NativeTest_DestroyDigestSession(s);
 }
 
 void test_digest(void)

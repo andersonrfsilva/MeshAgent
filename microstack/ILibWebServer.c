@@ -1454,7 +1454,7 @@ ILibExportMethod int ILibWebServer_Digest_ValidatePassword(struct ILibWebServer_
 
 #ifdef ILIB_NATIVE_TESTS
 // Native test fixtures: build a session that carries a parsed request header, without a server or socket.
-ILibWebServer_Session* ILibWebServer_NativeTest_CreateSession(const char* method, const char* authorization)
+ILibWebServer_Session* ILibWebServer_NativeTest_CreateDigestSession(const char* method, const char* authorization)
 {
 	ILibWebServer_Session* session = (ILibWebServer_Session*)calloc(1, ILibMemory_WEBSERVERSESSION_CONTAINERSIZE);
 	struct packetheader* hdr = ILibCreateEmptyPacket();
@@ -1477,7 +1477,7 @@ ILibWebServer_Session* ILibWebServer_NativeTest_CreateSession(const char* method
 	return session;
 }
 
-void ILibWebServer_NativeTest_DestroySession(ILibWebServer_Session* session)
+void ILibWebServer_NativeTest_DestroyDigestSession(ILibWebServer_Session* session)
 {
 	ILibWebServer_Session_SystemData* sd = ILibWebServer_Session_GetSystemData(session);
 	struct packetheader* hdr = ILibWebClient_GetHeaderFromDataObject(sd->WebClientDataObject);
