@@ -106,7 +106,9 @@ function certstore()
             certctx = this._Crypt32.CertFindCertificateInStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_SUBJECT_NAME, search, 0);
             if (certctx.Val == 0) { throw ('Not Found'); }
             // Found Certificate
-            var cer = Buffer.from(certctx.Deref(this._marshal.PointerSize, this._marshal.PointerSize).Deref(certctx.Deref(this._marshal.PointerSize * 2, 4).toBuffer().readUInt32LE()).toBuffer());
+            var nativeCer = certctx.Deref(this._marshal.PointerSize, this._marshal.PointerSize).Deref(certctx.Deref(this._marshal.PointerSize * 2, 4).toBuffer().readUInt32LE()).toBuffer();
+            var cer = Buffer.alloc(nativeCer.length);
+            nativeCer.copy(cer);
             return (require('tls').loadCertificate({ cer: cer }));
         }
         finally

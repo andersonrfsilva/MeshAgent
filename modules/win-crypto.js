@@ -332,7 +332,8 @@ function WinCrypto()
             var keyLen = publicKeyInfo.Deref(this._marshal.PointerSize == 4 ? 12 : 24, 4).toBuffer().readUInt32LE();
 
             var key = publicKeyInfo.Deref(this._marshal.PointerSize == 4 ? 16 : 32, this._marshal.PointerSize).Deref(keyLen);
-            pCert.publicKey = Buffer.from(key.toBuffer());
+            pCert.publicKey = Buffer.alloc(keyLen);
+            key.toBuffer().copy(pCert.publicKey);
             pCert.publicKey.oid = keyAlgorithm.Deref().String;
             // Copy pointer-bearing structures and their targets so retained views survive close().
             var marshal = this._marshal;

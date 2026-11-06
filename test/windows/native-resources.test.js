@@ -14,8 +14,8 @@ function loadModule(name, dependencies)
         if (Object.prototype.hasOwnProperty.call(dependencies, key)) { return dependencies[key]; }
         return require(key);
     };
-    new Function('require', 'module', 'exports', 'console', 'Date', source)(localRequire, module, module.exports,
-        { info1: function () {}, log: function () {} }, dependencies.Date || Date);
+    new Function('require', 'module', 'exports', 'console', 'Date', 'Buffer', source)(localRequire, module, module.exports,
+        { info1: function () {}, log: function () {} }, dependencies.Date || Date, dependencies.Buffer || Buffer);
     return module.exports;
 }
 
@@ -861,6 +861,7 @@ function uiResourceTests()
                         else
                         {
                             assert(startup, method + ' without GDI+ startup');
+                            if (method === 'GdipSetInterpolationMode') { assert(args[1] === 7, 'invalid interpolation enum'); }
                             if (method === 'SHCreateMemStream') { return acquire('stream'); }
                             if (method === 'GdipCreateBitmapFromStream') { args[1].value = acquire('image'); }
                             else if (method === 'GdipCreateBitmapFromScan0') { args[5].value = acquire('image'); }
@@ -874,7 +875,9 @@ function uiResourceTests()
         };
         var registration = imageSource.substring(imageSource.indexOf('var SHM,'), imageSource.indexOf('const x_icon'));
         var functions = imageSource.substring(imageSource.indexOf('function RGB('), imageSource.indexOf('function windows_notifybar_check('));
-        var api = new Function('GM', 'process', 'Buffer', 'SmoothingModeAntiAlias', 'InterpolationModeBicubic', registration + functions + '\nreturn { image: getScaledImage, release: windows_notifybar_releaseImages };')(gm, { platform: 'win32' }, Buffer, 5, 8);
+        var interpolation = Number(/const InterpolationModeBicubic = (\d+);/.exec(imageSource)[1]);
+        assert(interpolation === 7, 'production interpolation enum');
+        var api = new Function('GM', 'process', 'Buffer', 'SmoothingModeAntiAlias', 'InterpolationModeBicubic', registration + functions + '\nreturn { image: getScaledImage, release: windows_notifybar_releaseImages };')(gm, { platform: 'win32' }, Buffer, 5, interpolation);
         for (var i = 0; i < cycles; ++i)
         {
             count = 0;
@@ -919,8 +922,10 @@ exports.uiLive = function ()
     var registration = source.substring(source.indexOf('var SHM,'), source.indexOf('const x_icon'));
     var functions = source.substring(source.indexOf('function RGB('), source.indexOf('function windows_notifybar_check('));
     var gm = require('_GenericMarshal');
+    var interpolation = Number(/const InterpolationModeBicubic = (\d+);/.exec(source)[1]);
+    assert(interpolation === 7, 'production interpolation enum');
     var api = new Function('GM', 'process', 'Buffer', 'SmoothingModeAntiAlias', 'InterpolationModeBicubic',
-        registration + functions + '\nreturn { image: getScaledImage, release: windows_notifybar_releaseImages };')(gm, process, Buffer, 5, 7);
+        registration + functions + '\nreturn { image: getScaledImage, release: windows_notifybar_releaseImages };')(gm, process, Buffer, 5, interpolation);
     var icon = /const x_icon = '([^']+)'/.exec(source)[1];
     var user32 = gm.CreateNativeProxy('user32.dll');
     user32.CreateMethod('GetGuiResources');
@@ -993,6 +998,10 @@ function certificateResourceTests()
         function free(h, kind)
         {
             assert(!h.dead, 'double free: ' + kind);
+            if (kind == 'certificate')
+            {
+                for (var index = 0; index < nativeStorage.length; ++index) { nativeStorage[index].toBuffer().fill(0xa5); }
+            }
             h.dead = true;
             released[kind]++;
         }
@@ -1016,7 +1025,7 @@ function certificateResourceTests()
             cert = handle('certificate');
             var context = nativeVariable(pointerSize == 4 ? 20 : 40);
             cert.Deref = function (offset, length) { return context.Deref(offset, length); };
-            var der = nativeVariable('DER');
+            var der = nativeVariable('DER\0\u00e9');
             pointer(der, context, pointerSize);
             context.toBuffer().writeUInt32LE(der.toBuffer().length, pointerSize * 2);
             var info = nativeVariable(pointerSize == 4 ? 112 : 208);
@@ -1101,8 +1110,14 @@ function certificateResourceTests()
                 return proxy;
             }
         };
+        var testBuffer = { from: Buffer.from, alloc: function (length)
+        {
+            if (failure == 'bufferAllocation' && cert) { throw new Error('buffer allocation failure'); }
+            return Buffer.alloc(length);
+        } };
         return {
             dependencies: {
+                Buffer: testBuffer,
                 _GenericMarshal: marshal,
                 tls: { loadCertificate: function (options)
                 {
@@ -1134,7 +1149,7 @@ function certificateResourceTests()
     for (sizeIndex = 0; sizeIndex < sizes.length; ++sizeIndex)
     {
         var size = sizes[sizeIndex];
-        var storeFailures = ['name', 'provider', 'store', 'find', 'findThrow', 'load'];
+        var storeFailures = ['name', 'provider', 'store', 'find', 'findThrow', 'load', 'bufferAllocation'];
         for (i = 0; i < storeFailures.length; ++i)
         {
             f = fixture(size, storeFailures[i], 2, 1);
@@ -1145,7 +1160,7 @@ function certificateResourceTests()
         f = fixture(size, null, 2, 1);
         store = loadModule('win-certstore', f.dependencies);
         var loaded = store.GetCertificate('CN=test', 0);
-        assert(loaded.cer.toString('hex') == Buffer.from('DER\0').toString('hex'), 'DER must survive certificate free');
+        assert(loaded.cer.toString('hex') == Buffer.from('DER\0\u00e9\0').toString('hex'), 'DER must survive certificate free');
         f.check();
         var provider = store.OpenCryptoProvider();
         var opened = store.OpenStore(provider, 0);
@@ -1153,7 +1168,7 @@ function certificateResourceTests()
         provider.close(); provider.close(); provider.finalizer.call(provider); provider.finalizer.call(provider);
         throws(function () { store.OpenStore(provider, 0); }, 'closed provider must reject use');
         f.check();
-        var cryptoFailures = ['name', 'create', 'acquire', 1, 2, 3, 4, 5, 6, 7, 8];
+        var cryptoFailures = ['name', 'create', 'acquire', 'bufferAllocation', 1, 2, 3, 4, 5, 6, 7, 8];
         for (i = 0; i < cryptoFailures.length; ++i)
         {
             f = fixture(size, cryptoFailures[i], 2, 1);
@@ -1327,3 +1342,36 @@ function processHandleResourceTests()
 }
 
 exports.certificatesAndHandles = function () { certificateResourceTests(); processHandleResourceTests(); console.log("certificatesAndHandles PASS"); };
+
+exports.floatResolution = function ()
+{
+    var gm = require('_GenericMarshal'), gdip = gm.CreateNativeProxy('gdiplus.dll');
+    ['GdiplusStartup', 'GdiplusShutdown', 'GdipCreateBitmapFromScan0', 'GdipBitmapSetResolution',
+        'GdipGetImageHorizontalResolution', 'GdipDisposeImage'].forEach(function (name) { gdip.CreateMethod(name); });
+    gdip.GdipBitmapSetResolution._callType = 0x80000003;
+    var startup = gm.CreateVariable(24), token = gm.CreatePointer(), output = gm.CreatePointer();
+    var x = gm.CreateVariable(4), y = gm.CreateVariable(4), resolution = gm.CreateVariable(4);
+    var started = false, bitmap = null;
+    startup.toBuffer().fill(0);
+    startup.toBuffer().writeUInt32LE(1, 0);
+    try
+    {
+        assert(gdip.GdiplusStartup(token, startup, 0).Val === 0, 'GdiplusStartup failed');
+        started = true;
+        assert(gdip.GdipCreateBitmapFromScan0(1, 1, 0, 0x26200A, 0, output).Val === 0, 'bitmap creation failed');
+        bitmap = output.Deref();
+        x.toBuffer().writeFloatLE(96, 0);
+        y.toBuffer().writeFloatLE(96, 0);
+        assert(gdip.GdipBitmapSetResolution(bitmap, x, y).Val === 0, 'set resolution failed');
+        assert(gdip.GdipGetImageHorizontalResolution(bitmap, resolution).Val === 0, 'read resolution failed');
+        assert(resolution.toBuffer().readFloatLE(0) === 96, 'float resolution mismatch: value=' +
+            resolution.toBuffer().readFloatLE(0) + ' bytes=' + resolution.toBuffer().toString('hex') +
+            ' input=' + x.toBuffer().toString('hex'));
+        console.log('FLOAT_RESOLUTION=96 PASS');
+    }
+    finally
+    {
+        try { if (bitmap) { assert(gdip.GdipDisposeImage(bitmap).Val === 0, 'dispose failed'); } }
+        finally { if (started) { gdip.GdiplusShutdown(token.Deref()); } }
+    }
+};

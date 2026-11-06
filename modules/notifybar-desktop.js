@@ -60,7 +60,7 @@ const STM_SETIMAGE = 0x0172;
 const STM_GETIMAGE = 0x0173;
 const IMAGE_BITMAP = 0;
 const SmoothingModeAntiAlias = 5;
-const InterpolationModeBicubic = 8;
+const InterpolationModeBicubic = 7;
 
 const BS_BITMAP = 0x00000080;
 const BS_PUSHBUTTON = 0x00000000;
