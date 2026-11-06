@@ -208,6 +208,16 @@ In addition to the above tests, IPC Mode test adds the following tests:
 * Service Restart Test. Verifies that the agent can successfully restart itself.
 
 
+## Local IPC (child-container and win-dispatcher)
+
+On Windows, `child-container` and `win-dispatcher` start a helper process (for example in another user's session) and talk to it over named pipes.
+
+* Each launch creates a fresh 128-bit random token and an unpredictable pipe name. Both are passed to the helper in its private `-b64exec` bootstrap.
+* The first connection to a pipe is not trusted. The helper must send an authentication frame first (`{ "command": "auth", "token": ..., "channel": ... }`). `win-dispatcher` authenticates its primary and control pipes independently (channels `primary` and `control`). No module code or command is sent, and no `ready`/`connection` event is published, before authentication. A connection that fails authentication or framing is closed alone; the legitimate helper can still connect.
+* Framed messages use a 4-byte little-endian total length (including the header) followed by UTF-8 JSON. The total frame length is limited to 1 MiB (1,048,576 bytes); shorter than 4 or larger frames, and invalid JSON, close that socket. Messages that would exceed the limit cannot be sent.
+* Pipes are writable by all users only when the caller names another user (`options.user` or `options.uid`), because a cross-session helper needs access to the pipe. Same-owner launches use the default pipe ACL.
+* The token is not an isolation boundary against administrators, or against local users who can read the helper's command line.
+
 ## Feedback
 If you encounter a problem or have a suggestion to improve the product, you may file an [issue report](https://github.com/Ylianst/MeshAgent/issues/)
 
