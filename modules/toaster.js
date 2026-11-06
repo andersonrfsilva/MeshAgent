@@ -176,14 +176,20 @@ function Toaster()
                                 if (require('user-sessions').whoami() == 'root')
                                 {
                                     // We're root, so we must run in correct context
-                                    var xdg = require('user-sessions').findEnv(retVal.consoleUid, 'XDG_RUNTIME_DIR'); if (xdg == null) { xdg = ''; }
-                                    retVal.child = require('child_process').execFile('/bin/sh', ['sh']);
-                                    retVal.child.stdin.write('su - ' + retVal.username + ' -c "export DISPLAY=' + retVal.xinfo.display + '; export XDG_RUNTIME_DIR=' + xdg + '; notify-send \'' + retVal.title + '\' \'' + retVal.caption + '\'"\nexit\n');
+                                    var us = require('user-sessions');
+                                    var env = {};
+                                    var xdg = us.findEnv(retVal.consoleUid, 'XDG_RUNTIME_DIR');
+                                    var dbus = us.findEnv(retVal.consoleUid, 'DBUS_SESSION_BUS_ADDRESS');
+                                    if (retVal.xinfo.display) { env.DISPLAY = retVal.xinfo.display; }
+                                    if (retVal.xinfo.xauthority) { env.XAUTHORITY = retVal.xinfo.xauthority; }
+                                    if (xdg != null) { env.XDG_RUNTIME_DIR = xdg; }
+                                    if (dbus != null) { env.DBUS_SESSION_BUS_ADDRESS = dbus; }
+                                    retVal.child = require('child_process').execFile(require('message-box').notifysend.path, require('toaster-notify-args').buildNotifyArgs(retVal.title, retVal.caption), { uid: retVal.consoleUid, env: env });
                                 }
                                 else
                                 {
                                     // We're a regular user, so we don't need to do anything special
-                                    retVal.child = require('child_process').execFile(require('message-box').notifysend.path, ['notify-send', retVal.title, retVal.caption]);
+                                    retVal.child = require('child_process').execFile(require('message-box').notifysend.path, require('toaster-notify-args').buildNotifyArgs(retVal.title, retVal.caption));
                                 }
                                 retVal.child.descriptorMetadata = 'toaster (notify-send)'
                             }
@@ -253,14 +259,20 @@ function Toaster()
                                 if (require('user-sessions').whoami() == 'root')
                                 {
                                     // We're root, so we must run in correct context
-                                    var xdg = require('user-sessions').findEnv(retVal.consoleUid, 'XDG_RUNTIME_DIR'); if (xdg == null) { xdg = ''; }
-                                    retVal.child = require('child_process').execFile('/bin/sh', ['sh']);
-                                    retVal.child.stdin.write('su - ' + retVal.username + ' -c "export DISPLAY=' + retVal.xinfo.display + '; export XDG_RUNTIME_DIR=' + xdg + '; notify-send \'' + retVal.title + '\' \'' + retVal.caption + '\'"\nexit\n');
+                                    var us = require('user-sessions');
+                                    var env = {};
+                                    var xdg = us.findEnv(retVal.consoleUid, 'XDG_RUNTIME_DIR');
+                                    var dbus = us.findEnv(retVal.consoleUid, 'DBUS_SESSION_BUS_ADDRESS');
+                                    if (retVal.xinfo.display) { env.DISPLAY = retVal.xinfo.display; }
+                                    if (retVal.xinfo.xauthority) { env.XAUTHORITY = retVal.xinfo.xauthority; }
+                                    if (xdg != null) { env.XDG_RUNTIME_DIR = xdg; }
+                                    if (dbus != null) { env.DBUS_SESSION_BUS_ADDRESS = dbus; }
+                                    retVal.child = require('child_process').execFile(require('message-box').notifysend.path, require('toaster-notify-args').buildNotifyArgs(retVal.title, retVal.caption), { uid: retVal.consoleUid, env: env });
                                 }
                                 else
                                 {
                                     // We're a regular user, so we don't need to do anything special
-                                    retVal.child = require('child_process').execFile(require('message-box').notifysend.path, ['notify-send', retVal.title, retVal.caption]);
+                                    retVal.child = require('child_process').execFile(require('message-box').notifysend.path, require('toaster-notify-args').buildNotifyArgs(retVal.title, retVal.caption));
                                 }
                                 retVal.child.descriptorMetadata = 'toaster (notify-send)'
                             }
