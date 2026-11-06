@@ -39,6 +39,9 @@ foreach ($mode in $cases) {
             Write-Output "EXIT=$($child.ExitCode)"
             if ($child.ExitCode -ne 0 -or $text -match 'FATAL EXCEPTION|FAIL=|access violation|stack underflow') { throw 'Agent failed' }
             if (($text | Select-String -Pattern 'END_RETURNED' -AllMatches).Matches.Count -ne $connections) { throw 'Missing end return' }
+        } catch {
+            if (Test-Path $log) { Write-Output (Get-Content $log -Raw) }
+            throw
         } finally {
             Get-Process | Where-Object { $_.Path -and $_.Path -like '*ma-032*' -and $_.Path -eq $Agent } | Stop-Process -Force
             Remove-Item $cmd, $log -ErrorAction SilentlyContinue

@@ -32,11 +32,11 @@ var server = net.createServer(function (c) {
     if (mode === 'close') { server.close(); }
     if (mode === 'throw') { throw new Error('ma-032-expected'); }
 });
-server.maxConnections = Number(process.env.MA032_MAX || 1);
+var maxConnections = Number(process.env.MA032_MAX || 1);
 server.on('error', fail);
 function announce() { console.log('PATH=' + path); console.log('LISTENING'); }
 server.on('listening', announce);
-server.listen({ path: path, writableAll: true });
+server.listen({ path: path, writableAll: true, maxConnections: maxConnections });
 // The Windows named-pipe listen path never emits 'listening'; the pipe exists once listen() returns.
 if (process.platform === 'win32') { announce(); }
 // Once every expected connection has been ended, give the chain several later turns, then shut down.

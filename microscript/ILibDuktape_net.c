@@ -1544,7 +1544,8 @@ duk_ret_t ILibDuktape_net_server_listen(duk_context *ctx)
 		}
 		//printf("ConnectNamedPipe(%s)\n", ipc);
 		duk_push_sprintf(ctx, "net.ipcServer [listen: %s]", ipc);
-		ConnectNamedPipe(winIPC->mPipeHandle, &winIPC->overlapped);
+		// A client that connects before this call completes the connection without signaling the overlapped event, so signal it here or the accept would be lost
+		if (!ConnectNamedPipe(winIPC->mPipeHandle, &winIPC->overlapped) && GetLastError() == ERROR_PIPE_CONNECTED) { SetEvent(winIPC->overlapped.hEvent); }
 		ILibChain_AddWaitHandleEx(duk_ctx_chain(ctx), winIPC->overlapped.hEvent, -1, ILibDuktape_net_server_IPC_ConnectSink, winIPC, (char*)duk_get_string(ctx, -1));
 		duk_pop(ctx);
 
