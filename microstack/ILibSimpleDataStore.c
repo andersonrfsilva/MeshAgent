@@ -1151,19 +1151,13 @@ __EXPORT_TYPE int ILibSimpleDataStore_Compact(ILibSimpleDataStore dataStore)
 	}
 	else
 	{
+		// Compaction failed, keep the original data store and discard the partial temporary file
 		retVal = 1;
 		fclose(compacted);
 		remove(tmp);
 		clearerr(root->dataFile);
 		root->dirtySize = 0;
 		ILibSimpleDataStore_RebuildKeyTable(root);
-	}
-	else
-	{
-		// Compaction failed, keep the original data store and discard the partial temporary file
-		fclose(compacted);
-		remove(tmp);
-		retVal = 1;
 	}
 
 	free(tmp); // Free the temporary file name
