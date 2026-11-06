@@ -639,6 +639,123 @@ function serviceManager()
         this.proxy2 = this.GM.CreateNativeProxy('Kernel32.dll');
         this.proxy2.CreateMethod('GetLastError');
 
+        this.proxy.CreateMethod('ConvertStringSecurityDescriptorToSecurityDescriptorW');
+        this.proxy.CreateMethod('GetSecurityDescriptorDacl');
+        this.proxy.CreateMethod('SetNamedSecurityInfoW');
+        this.proxy.CreateMethod('GetNamedSecurityInfoW');
+        this.proxy.CreateMethod('GetAce');
+        this.proxy.CreateMethod('ConvertSidToStringSidW');
+        this.proxy2.CreateMethod('LocalFree');
+        this.proxy2.CreateMethod('GetFileAttributesW');
+        this.proxy2.CreateMethod('GetFullPathNameW');
+
+        this.installAclPath = function (path)
+        {
+            var wide = this.GM.CreateVariable(65536);
+            var length = this.proxy2.GetFullPathNameW(this.GM.CreateVariable(path, { wide: true }), 32768, wide, 0).Val;
+            if (length == 0 || length >= 32768) { throw ('Cannot resolve installation path'); }
+            var result = wide.Wide2UTF8;
+            if (!/^[a-zA-Z]:\\/.test(result)) { throw ('Installation requires a local absolute path'); }
+            return result.length > 3 ? result.replace(/\\+$/, '') : result;
+        };
+        this.installAclAttributes = function (path)
+        {
+            var attributes = this.proxy2.GetFileAttributesW(this.GM.CreateVariable(path, { wide: true })).Val;
+            if (attributes == -1 || attributes == 0xFFFFFFFF) { throw ('Cannot inspect installation path: ' + path); }
+            if ((attributes & 0x400) != 0) { throw ('Reparse-point installation path: ' + path); }
+            return attributes;
+        };
+        this.installAclTrustedSid = function (sid)
+        {
+            var text = this.GM.CreatePointer();
+            if (this.proxy.ConvertSidToStringSidW(sid, text).Val == 0) { throw ('Cannot inspect installation owner or trustee'); }
+            try
+            {
+                var value = text.Deref().Wide2UTF8;
+                return value == 'S-1-5-18' || value == 'S-1-5-32-544' ||
+                    value == 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464';
+            }
+            finally { if (this.proxy2.LocalFree(text.Deref()).Val != 0) { throw ('Cannot free installation SID'); } }
+        };
+        this.installAclSafe = function (path, ancestor)
+        {
+            var owner = this.GM.CreatePointer(), dacl = this.GM.CreatePointer(), descriptor = this.GM.CreatePointer();
+            // SE_FILE_OBJECT = 1; OWNER_SECURITY_INFORMATION = 1; DACL_SECURITY_INFORMATION = 4.
+            if (this.proxy.GetNamedSecurityInfoW(this.GM.CreateVariable(path, { wide: true }), 1, 5, owner, 0, dacl, 0, descriptor).Val != 0)
+            {
+                throw ('Cannot inspect installation ACL: ' + path);
+            }
+            try
+            {
+                if (!this.installAclTrustedSid(owner.Deref()) || dacl.Deref().Val == 0) { return false; }
+                var acl = dacl.Deref(), count = acl.Deref(0, 8).toBuffer().readUInt16LE(4);
+                var ace = this.GM.CreatePointer();
+                // Ancestors must forbid replacement and ACL takeover. Adding a sibling alone does not replace a protected child.
+                var unsafe = ancestor ? 0x500D0040 : 0x500D0156;
+                for (var n = 0; n < count; ++n)
+                {
+                    if (this.proxy.GetAce(acl, n, ace).Val == 0) { throw ('Cannot inspect installation ACE: ' + path); }
+                    var header = ace.Deref().Deref(0, 4).toBuffer();
+                    // INHERIT_ONLY_ACE does not apply to this object. Unsupported ACE types fail closed.
+                    if ((header[1] & 8) != 0) { continue; }
+                    if (header[0] != 0 && header[0] != 1) { return false; }
+                    if (header.readUInt16LE(2) < 16) { return false; }
+                    if (header[0] == 1) { continue; }
+                    var mask = ace.Deref().Deref(4, 4).toBuffer().readUInt32LE();
+                    // Ignore denies conservatively; never mistake the elevated installer's access for ordinary-user access.
+                    if ((mask & unsafe) != 0 && !this.installAclTrustedSid(ace.Deref().Deref(8, header.readUInt16LE(2) - 8))) { return false; }
+                }
+                return true;
+            }
+            finally { if (this.proxy2.LocalFree(descriptor.Deref()).Val != 0) { throw ('Cannot free installation descriptor'); } }
+        };
+        this.installAclCheckParents = function (path, force)
+        {
+            var parts = path.split('\\'), current = parts[0] + '\\', safe = true;
+            for (var n = 1; n < parts.length; ++n)
+            {
+                this.installAclAttributes(current);
+                try
+                {
+                    if (!this.installAclSafe(current, true)) { throw ('Unsafe installation ancestor: ' + current); }
+                }
+                catch (ancestorError)
+                {
+                    if (!force) { throw ancestorError; }
+                    process.stdout.write('\nSECURITY WARNING: --force permits unsafe installation ancestor: ' + current + '\n');
+                    safe = false;
+                }
+                current += (current.length > 3 ? '\\' : '') + parts[n];
+                if (!require('fs').existsSync(current)) { break; }
+            }
+            return safe;
+        };
+        this.installAclProtect = function (path, directory)
+        {
+            this.installAclAttributes(path);
+            var descriptor = this.GM.CreatePointer(), dacl = this.GM.CreatePointer();
+            var present = this.GM.CreateInteger(), defaulted = this.GM.CreateInteger();
+            var flags = directory ? 'OICI' : '';
+            var sddl = 'D:P(A;' + flags + ';FA;;;SY)(A;' + flags + ';FA;;;BA)(A;' + flags + ';0x1200a9;;;BU)';
+            if (this.proxy.ConvertStringSecurityDescriptorToSecurityDescriptorW(this.GM.CreateVariable(sddl, { wide: true }), 1, descriptor, 0).Val == 0)
+            {
+                throw ('Cannot create installation ACL');
+            }
+            try
+            {
+                if (this.proxy.GetSecurityDescriptorDacl(descriptor.Deref(), present, dacl, defaulted).Val == 0 || present.toBuffer().readUInt32LE() == 0)
+                {
+                    throw ('Cannot obtain installation DACL');
+                }
+                // SE_FILE_OBJECT = 1; DACL_SECURITY_INFORMATION = 4; PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000.
+                // Owner and group are preserved; an untrusted owner remains unsafe and is rejected below.
+                var result = this.proxy.SetNamedSecurityInfoW(this.GM.CreateVariable(path, { wide: true }), 1, 0x80000004, 0, 0, dacl.Deref(), 0).Val;
+                if (result != 0) { throw ('Cannot protect installation path: ' + path + ' (' + result + ')'); }
+                if (!this.installAclSafe(path, false)) { throw ('Unsafe installation owner: ' + path); }
+            }
+            finally { if (this.proxy2.LocalFree(descriptor.Deref()).Val != 0) { throw ('Cannot free installation descriptor'); } }
+        };
+
         this.isAdmin = function isAdmin() {
             var NTAuthority = this.GM.CreateVariable(6);
             NTAuthority.toBuffer().writeInt8(5, 5);
@@ -2314,7 +2431,41 @@ function serviceManager()
                         break;
                 }
             }
-            if (!options.installInPlace) { prepareFolders(options.installPath); }
+            var installDirectory;
+            if (options.installInPlace)
+            {
+                options.servicePath = this.installAclPath(process.execPath);
+                installDirectory = options.servicePath.substring(0, options.servicePath.lastIndexOf('\\'));
+                this.installAclAttributes(options.servicePath);
+                this.installAclAttributes(installDirectory);
+                var safeParents = this.installAclCheckParents(installDirectory, options.force);
+                var safeInPlace = false;
+                try
+                {
+                    safeInPlace = safeParents && this.installAclSafe(installDirectory, false) && this.installAclSafe(options.servicePath, false);
+                }
+                catch (aclError) { if (!options.force) { throw aclError; } }
+                if (!safeInPlace)
+                {
+                    if (!options.force) { throw ('Unsafe in-place installation; --force is required'); }
+                    process.stdout.write('\nSECURITY WARNING: forced in-place installation permits untrusted replacement of privileged service files.\n');
+                }
+                options.installPath = installDirectory + '\\';
+            }
+            else
+            {
+                installDirectory = this.installAclPath(options.installPath);
+                this.installAclCheckParents(installDirectory, options.force);
+                prepareFolders(installDirectory + '\\');
+                this.installAclCheckParents(installDirectory, options.force);
+                this.installAclProtect(installDirectory, true);
+                options.installPath = installDirectory + '\\';
+                if (/[\\/:]/.test(options.target)) { throw ('Invalid installation target'); }
+                if (require('fs').existsSync(options.installPath + options.target + '.exe'))
+                {
+                    this.installAclProtect(options.installPath + options.target + '.exe', false);
+                }
+            }
             if (options.servicePath == process.execPath) { options._isMeshAgent = true; }
 
             if (!options.installInPlace)
@@ -2325,12 +2476,43 @@ function serviceManager()
                 }
                 options.servicePath = options.installPath + options.target + '.exe';
             }
-            else
+            if (!options.installInPlace)
             {
-                options.servicePath = process.execPath;
-                options.installPath = process.execPath.split('\\');
-                options.installPath.pop();
-                options.installPath = options.installPath.join('\\') + '\\';
+                this.installAclProtect(options.servicePath, false);
+            }
+            if (options.files)
+            {
+                for (var fileIndex in options.files)
+                {
+                    var fileName = extractFileName(options.files[fileIndex]);
+                    if (/[\\/:]/.test(fileName) || fileName == '.' || fileName == '..') { throw ('Invalid installation filename'); }
+                    var fileDestination = options.installPath + fileName;
+                    if (require('fs').existsSync(fileDestination))
+                    {
+                        this.installAclAttributes(fileDestination);
+                        if (!options.installInPlace) { this.installAclProtect(fileDestination, false); }
+                    }
+                    if (options.files[fileIndex]._buffer)
+                    {
+                        require('fs').writeFileSync(fileDestination, options.files[fileIndex]._buffer);
+                    }
+                    else if (this.installAclPath(extractFileSource(options.files[fileIndex])).toLowerCase() != fileDestination.toLowerCase())
+                    {
+                        require('fs').copyFileSync(extractFileSource(options.files[fileIndex]), fileDestination);
+                    }
+                    if (!options.installInPlace) { this.installAclProtect(fileDestination, false); }
+                }
+            }
+            if (!options.installInPlace)
+            {
+                var installedFiles = require('fs').readdirSync(options.installPath + '*');
+                for (var installedIndex = 0; installedIndex < installedFiles.length; ++installedIndex)
+                {
+                    if (/\.(msh|db|proxy)$/i.test(installedFiles[installedIndex]))
+                    {
+                        this.installAclProtect(options.installPath + installedFiles[installedIndex], false);
+                    }
+                }
             }
 
             console.info1('   Install Path = ' + options.installPath);
@@ -2362,7 +2544,7 @@ function serviceManager()
             }
 
             console.info1('   CreateServiceW()');
-            var h = this.proxy.CreateServiceW(handle, serviceName, displayName, allAccess, 0x10 | 0x100, serviceType, 0, servicePath, 0, 0, 0, 0, 0);
+            var h = this.proxy.CreateServiceW(handle, serviceName, displayName, allAccess, 0x10, serviceType, 0, servicePath, 0, 0, 0, 0, 0);
             if (h.Val == 0) { this.proxy.CloseServiceHandle(handle); throw ('Error Creating Service: ' + this.proxy2.GetLastError().Val); }
             console.info1('      => SUCCESS');
 
@@ -2898,7 +3080,7 @@ function serviceManager()
             }
         }
 
-        if (options.files)
+        if (options.files && process.platform != 'win32')
         {
             for (var i in options.files)
             {
