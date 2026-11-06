@@ -27,6 +27,21 @@ For more information, [visit MeshCentral.com](https://www.meshcentral.com).
 See [Agent releases](docs/releases.md) for version tags, beta releases, release
 assets and migration of the binaries previously bundled with MeshCentral.
 
+### Windows service self-update
+
+The updater stages a copy of the current agent as `<target>.update-worker.exe`.
+The candidate never hosts updater code: SCM executes it only after replacement.
+Candidates must have an `MZ` header and exceed 1 MiB before a transaction lock is created.
+The launcher waits up to ten seconds for the worker handshake. A failed launch
+removes the lock and candidate; service startup also reclaims abandoned launch
+transactions. Active transactions and backup/stage evidence remain for operator
+recovery after real update failures.
+
+The worker removes its own staged image with POSIX file disposition on Windows
+10 1709 / Server 2019 and newer. If unsupported, it schedules deletion at reboot
+and logs that fallback. A later startup of this agent also removes an abandoned
+worker image. This does not require the replacement agent to embed updater code.
+
 ## MSH format
 The MeshAgent gets it's security and connection instructions from a .msh text file formatted with each line being a "key=value". The .msh file is generally created by the MeshCentral server and, for example, would look like this:
 
