@@ -1,5 +1,8 @@
 ## Mesh Agent Release Notes
 
+### Unreleased
+- Fixed Windows service update workers remaining until reboot on NTFS: rename the mapped image stream before retrying POSIX deletion, log Win32 failures, and retain reboot fallback for unsupported systems.
+
 ### Changes since v1.0.0
 - AutoAccept timer added for Windows User Consent
 - Fixed Column Resize Mouse Cursor on Windows

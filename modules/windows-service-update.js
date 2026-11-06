@@ -314,9 +314,36 @@ function retire(api, transaction)
             var flags = api.GM.CreateVariable(4);
             flags.toBuffer().writeUInt32LE(3, 0);
             removed = !!api.kernel.SetFileInformationByHandle(handle, 21, flags, 4).Val;
+            if (!removed)
+            {
+                var error = api.kernel.GetLastError().Val;
+                log(transaction, 'worker POSIX disposition failed: ' + error);
+                if (error == 5)
+                {
+                    // NTFS rejects deletion of the mapped default stream. Move it to an ADS, then unlink the file.
+                    var stream = ':retired', offset = api.GM.PointerSize == 8 ? 20 : 12;
+                    var rename = api.GM.CreateVariable(offset + stream.length * 2 + 2);
+                    rename.toBuffer().writeUInt32LE(stream.length * 2, offset - 4);
+                    api.wide(stream).toBuffer().copy(rename.toBuffer(), offset, 0, stream.length * 2);
+                    if (api.kernel.SetFileInformationByHandle(handle, 3, rename, rename._size).Val)
+                    {
+                        api.kernel.CloseHandle(handle);
+                        handle = api.kernel.CreateFileW(api.wide(transaction.worker), 0x00010000, 7, 0, 3, 0, 0);
+                        if (handle.Val != -1 && handle.Val != 0xFFFFFFFF)
+                        {
+                            removed = !!api.kernel.SetFileInformationByHandle(handle, 21, flags, 4).Val;
+                            if (!removed) { log(transaction, 'worker renamed POSIX disposition failed: ' + api.kernel.GetLastError().Val); }
+                        }
+                        else { log(transaction, 'worker reopen failed: ' + api.kernel.GetLastError().Val); }
+                    }
+                    else { log(transaction, 'worker stream rename failed: ' + api.kernel.GetLastError().Val); }
+                }
+            }
         }
-        finally { api.kernel.CloseHandle(handle); }
+        finally { if (handle.Val != -1 && handle.Val != 0xFFFFFFFF) { api.kernel.CloseHandle(handle); } }
     }
+    else { log(transaction, 'worker open failed: ' + api.kernel.GetLastError().Val); }
+    if (removed) { log(transaction, 'worker removed'); }
     if (!removed)
     {
         if (!api.kernel.MoveFileExW(api.wide(transaction.worker), 0, 4).Val)

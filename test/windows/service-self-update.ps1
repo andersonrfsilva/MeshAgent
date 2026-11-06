@@ -31,6 +31,14 @@ function Wait-For([scriptblock]$test, [string]$description, [int]$seconds = 45) 
 }
 function Service-State { Get-CimInstance Win32_Service -Filter "Name='$name'" }
 function Hash([string]$path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash }
+function Assert-WorkerRemoved {
+    $log = Get-Content -LiteralPath ($target + '.update.log') -Raw
+    Assert ($log -match '(?m) worker removed\r?$') 'Missing immediate worker removal diagnostic'
+    Assert ($log -notmatch 'deferred until reboot') 'Worker removal deferred until reboot'
+    Assert (@(Get-ChildItem -LiteralPath $directory -Filter '*.update-worker.exe').Count -eq 0) 'Update worker remains'
+    Get-Content -LiteralPath ($target + '.update.log') -Tail 12
+    Get-ChildItem -LiteralPath $directory | Select-Object Name,Length | Format-Table -AutoSize
+}
 function Clear-Evidence {
     foreach ($suffix in @('.update-stage', '.update-backup', '.update-worker.exe', '.update.log')) {
         Remove-Item -LiteralPath ($target + $suffix) -Force -ErrorAction SilentlyContinue
@@ -182,6 +190,7 @@ try {
         Assert (!(Test-Path -LiteralPath $candidate)) 'Success candidate not removed'
         Assert $observedLoaded 'Did not observe the loaded worker image'
         Wait-For { @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq ($target + '.update-worker.exe') }).Count -eq 0 } 'worker exit'
+        Assert-WorkerRemoved
         Write-Output "CMD_COUNTS=$($counts -join ',') (shared VM; attribution asserted)"
         $events = @(Get-Event -SourceIdentifier 'ma-031-process-start' -ErrorAction SilentlyContinue)
         $tree = @([uint32]$oldPid, [uint32]$state.ProcessId)
@@ -206,6 +215,7 @@ try {
     Assert ((Hash $target) -eq $expectedHash) 'Upstream candidate hash mismatch'
     Assert (!(Test-Path -LiteralPath $candidate)) 'Upstream candidate not consumed'
     Wait-For { @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq ($target + '.update-worker.exe') }).Count -eq 0 } 'upstream worker exit'
+    Assert-WorkerRemoved
     Write-Output "PASS: official upstream candidate RUNNING SHA256=$expectedHash; no lock; candidate consumed"
 } finally {
     if ($watcher) {
