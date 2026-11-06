@@ -522,21 +522,35 @@ function taskObject(j)
     this._task = j;
     this.run = function run(arr)
     {
+        if (!this._task) { throw ('Task is closed'); }
         var val = ConvertStringArray(arr);
         var running = GM.CreatePointer();
-        this._task.funcs.Run(this._task.Deref(), val, running);
+        var hr = this._task.funcs.Run(this._task.Deref(), val, running);
+        try
+        {
+            if (hr.Val != 0) { throw ('IRegisteredTask::Run failed ' + hr.Val); }
+        }
+        finally
+        {
+            if (running.Deref().Val != 0)
+            {
+                require('win-com').marshalFunctions(running.Deref(), UnknownFunctions).Release(running.Deref());
+            }
+        }
+    };
+    this.close = function close()
+    {
+        if (!this._task) { return; }
+        var task = this._task;
+        this._task = null;
+        task.funcs.Release(task.Deref());
+        task._rf.funcs.Release(task._rf.Deref());
+        task._ts.funcs.Release(task._ts);
+        task._rf = null;
+        task._ts = null;
     };
     require('events').EventEmitter.call(this);
-    this.once('~', function ()
-    {
-        this._task._rf.funcs.Release(this._task._rf.Deref());
-        this._task._ts.funcs.Release(this._task._ts);
-
-        this._task._rf = null;
-        this._task._ts = null;
-        this._task = null;
-        console.info1('taskObject Finalized');
-    })
+    this.once('~', this.close);
 }
 
 //
@@ -649,8 +663,7 @@ function addTask(options)
 
 
     // Instantiate the Windows Task Scheduler service
-    var taskService = require('win-com').createInstance(require('win-com').CLSIDFromString(CLSID_TaskScheduler), require('win-com').IID_IUnknown);
-    taskService.funcs = require('win-com').marshalFunctions(taskService, TaskServiceFunctions);
+    var taskService = null;
 
     var hr;
     var serverName = GM.CreateVariable(24);
@@ -671,28 +684,28 @@ function addTask(options)
     var execAction = GM.CreatePointer();
     var registeredTask = GM.CreatePointer();
 
+    try
+    {
+    taskService = require('win-com').createInstance(require('win-com').CLSIDFromString(CLSID_TaskScheduler), require('win-com').IID_IUnknown);
+    taskService.funcs = require('win-com').marshalFunctions(taskService, TaskServiceFunctions);
     // Connect to the Task Scheduler
     taskService.funcs.Connect._callType = 1;
     hr = taskService.funcs.Connect(taskService, serverName, user, domain, password);
     if (hr.Val != 0)
     {
-        taskService.funcs.Release(taskService);
         throw ('ITaskService::Connect failed ' + hr.Val);
     }
     hr = taskService.funcs.GetFolder(taskService, GM.CreateVariable('\\', { wide: true }), rootFolder);
     if (hr.Val != 0)
     {
-        taskService.funcs.Release(taskService);
         throw ('ITaskService failed to get Root folder ' + hr.Val);
     }
     rootFolder.funcs = require('win-com').marshalFunctions(rootFolder.Deref(), TaskFolderFunctions);
 
     // Create an empty task
     hr = taskService.funcs.NewTask(taskService, 0, task);
-    taskService.funcs.Release(taskService); // No longer needed going forward
     if (hr.Val != 0)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
         throw ('ITaskService failed to create new task ' + hr.Val);
     }
 
@@ -701,18 +714,13 @@ function addTask(options)
     hr = task.funcs.get_RegistrationInfo(task.Deref(), regInfo);
     if (hr.Val != 0)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
-        task.funcs.Release(task.Deref());
         throw ('ITaskService failed to get RegistrationInfo ' + hr.Val);
     }
 
     regInfo.funcs = require('win-com').marshalFunctions(regInfo.Deref(), RegistrationInfoFunctions);
-    regInfo.funcs.Release(regInfo.Deref()); // Not needed going forward
     hr = regInfo.funcs.put_Author(regInfo.Deref(), GM.CreateVariable(options.author, {wide: true}));    
     if (hr.Val != 0)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
-        task.funcs.Release(task.Deref());
         throw ('ITaskService failed to put Author ' + hr.Val);
     }
 
@@ -722,8 +730,6 @@ function addTask(options)
         hr = task.funcs.get_Principal(task.Deref(), principal);
         if (hr.Val != 0)
         {
-            rootFolder.funcs.Release(rootFolder.Deref());
-            task.funcs.Release(task.Deref());
             throw ('ITaskService failed to get Principal ' + hr.Val);
         }
 
@@ -737,9 +743,6 @@ function addTask(options)
             }
             catch (z)
             {
-                principal.funcs.Release(principal.Deref()); // No longer needed
-                rootFolder.funcs.Release(rootFolder.Deref());
-                task.funcs.Release(task.Deref());
                 throw ('ITaskService failed to resolve username: ' + options.user + ' ' + hr.Val);
             }
         }
@@ -747,9 +750,6 @@ function addTask(options)
         hr = principal.funcs.put_LogonType(principal.Deref(), (options.user == 'SYSTEM' ? TASK_LOGON_SERVICE_ACCOUNT : TASK_LOGON_INTERACTIVE_TOKEN));
         if (hr.Val != 0)
         {
-            principal.funcs.Release(principal.Deref()); // No longer needed
-            rootFolder.funcs.Release(rootFolder.Deref());
-            task.funcs.Release(task.Deref());
             throw ('ITaskService failed to put logonType ' + hr.Val);
         }
 
@@ -759,39 +759,29 @@ function addTask(options)
             hr = principal.funcs.put_UserId(principal.Deref(), GM.CreateVariable(options.userID, { wide: true }));
             if (hr.Val != 0)
             {
-                principal.funcs.Release(principal.Deref()); // No longer needed
-                rootFolder.funcs.Release(rootFolder.Deref());
-                task.funcs.Release(task.Deref());
                 throw ('ITaskService failed to put user id ' + hr.Val);
             }
         }
-        principal.funcs.Release(principal.Deref()); // No longer needed
     }
 
     hr = task.funcs.get_Settings(task.Deref(), taskSettings);
     if (hr.Val != 0)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
-        task.funcs.Release(task.Deref());
         throw ('ITaskService failed to get settings ' + hr.Val);
     }
     taskSettings.funcs = require('win-com').marshalFunctions(taskSettings.Deref(), TaskSettingsFunctions);
 
     // Set some atrtibutes, so that the task will run, regardless of AC power state and network state
-    if(taskSettings.funcs.put_StopIfGoingOnBatteries(taskSettings.Deref(), 0).Val != 0 || 
-        taskSettings.funcs.put_DisallowStartIfOnBatteries(taskSettings.Deref(), 0).Val != 0 ||
-        taskSettings.funcs.put_RunOnlyIfNetworkAvailable(taskSettings.Deref(), 0).Val != 0)
+    var attributes = ['put_StopIfGoingOnBatteries', 'put_DisallowStartIfOnBatteries', 'put_RunOnlyIfNetworkAvailable'];
+    for (var i = 0; i < attributes.length; ++i)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
-        task.funcs.Release(task.Deref());
-        throw ('ITaskService failed to set attributes ' + hr.Val);
+        hr = taskSettings.funcs[attributes[i]](taskSettings.Deref(), 0);
+        if (hr.Val != 0) { throw ('ITaskSettings::' + attributes[i] + ' failed ' + hr.Val); }
     }
 
     hr = task.funcs.get_Triggers(task.Deref(), triggerCollection);
     if (hr.Val != 0)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
-        task.funcs.Release(task.Deref());
         throw ('ITaskService failed to get Triggers ' + hr.Val);
     }
     triggerCollection.funcs = require('win-com').marshalFunctions(triggerCollection.Deref(), TriggerCollectionFunctions);
@@ -800,8 +790,6 @@ function addTask(options)
     hr = triggerCollection.funcs.Create(triggerCollection.Deref(), TASK_TRIGGER_TIME, unknownTrigger);
     if (hr.Val != 0)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
-        task.funcs.Release(task.Deref());
         throw ('ITaskService failed to get create trigger ' + hr.Val);
     }
     unknownTrigger.funcs = require('win-com').marshalFunctions(unknownTrigger.Deref(), UnknownFunctions);
@@ -809,17 +797,13 @@ function addTask(options)
     hr = unknownTrigger.funcs.QueryInterface(unknownTrigger.Deref(), require('win-com').IIDFromString(IID_TimeTrigger), timeTrigger);
     if (hr.Val != 0)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
-        task.funcs.Release(task.Deref());
         throw ('QueryInterface failed for IID_TimeTrigger ' + hr.Val);
     }
-    timeTrigger.funcs = require('win-com').marshalFunctions(unknownTrigger.Deref(), TimeTriggerFunctions);
+    timeTrigger.funcs = require('win-com').marshalFunctions(timeTrigger.Deref(), TimeTriggerFunctions);
 
     hr = timeTrigger.funcs.put_Id(timeTrigger.Deref(), GM.CreateVariable(options.id, { wide: true }));
     if (hr.Val != 0)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
-        task.funcs.Release(task.Deref());
         throw ('ITaskService failed to get put TriggerID ' + hr.Val);
     }
 
@@ -827,8 +811,6 @@ function addTask(options)
     hr = timeTrigger.funcs.put_StartBoundary(timeTrigger.Deref(), GM.CreateVariable(options.startTime, { wide: true }));
     if (hr.Val != 0)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
-        task.funcs.Release(task.Deref());
         throw ('ITaskService failed to set StartBoundary ' + hr.Val);
     }
 
@@ -838,8 +820,6 @@ function addTask(options)
         hr = timeTrigger.funcs.put_EndBoundary(timeTrigger.Deref(), GM.CreateVariable(options.endTime, { wide: true }));
         if(hr.Val!=0)
         {
-            rootFolder.funcs.Release(rootFolder.Deref());
-            task.funcs.Release(task.Deref());
             throw ('ITaskService failed to set EndBoundary ' + hr.Val);
         }
     }
@@ -848,8 +828,6 @@ function addTask(options)
     hr = task.funcs.get_Actions(task.Deref(), actionCollection);
     if (hr.Val != 0)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
-        task.funcs.Release(task.Deref());
         throw ('ITaskService failed to get Actions ' + hr.Val);
     }
     actionCollection.funcs = require('win-com').marshalFunctions(actionCollection.Deref(), ActionCollectionFunctions);
@@ -858,8 +836,6 @@ function addTask(options)
     hr = actionCollection.funcs.Create(actionCollection.Deref(), TASK_ACTION_EXEC, taskAction);
     if (hr.Val != 0)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
-        task.funcs.Release(task.Deref());
         throw ('ITaskService failed to create Task ' + hr.Val);
     }
     taskAction.funcs = require('win-com').marshalFunctions(taskAction.Deref(), ActionFunctions);
@@ -867,8 +843,6 @@ function addTask(options)
     hr = taskAction.funcs.QueryInterface(taskAction.Deref(), require('win-com').IIDFromString(IID_ExecAction), execAction);
     if (hr.Val != 0)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
-        task.funcs.Release(task.Deref());
         throw ('QueryInterface failed for IID_ExecAction ' + hr.Val);
     }
     execAction.funcs = require('win-com').marshalFunctions(execAction.Deref(), ExecActionFunctions);
@@ -876,8 +850,6 @@ function addTask(options)
     hr = execAction.funcs.put_Path(execAction.Deref(), GM.CreateVariable(options.execPath, { wide: true }));
     if (hr.Val != 0)
     {
-        rootFolder.funcs.Release(rootFolder.Deref());
-        task.funcs.Release(task.Deref());
         throw ('ITaskService failed to put action path ' + hr.Val);
     }
 
@@ -887,8 +859,6 @@ function addTask(options)
         hr = execAction.funcs.put_Arguments(execAction.Deref(), GM.CreateVariable(options.arguments.join(' '), { wide: true }));
         if (hr.Val != 0)
         {
-            rootFolder.funcs.Release(rootFolder.Deref());
-            task.funcs.Release(task.Deref());
             throw ('ITaskService failed to put action arguments ' + hr.Val);
         }  
     }
@@ -899,8 +869,6 @@ function addTask(options)
         hr = execAction.funcs.put_WorkingDirectory(execAction.Deref(), GM.CreateVariable(options.workingDirectory, { wide: true }));
         if (hr.Val != 0)
         {
-            rootFolder.funcs.Release(rootFolder.Deref());
-            task.funcs.Release(task.Deref());
             throw ('ITaskService failed to put working directory ' + hr.Val);
         } 
     }
@@ -919,11 +887,26 @@ function addTask(options)
         GM.CreateVariable('', { wide: true }),
         registeredTask);
 
-    rootFolder.funcs.Release(rootFolder.Deref());
-    task.funcs.Release(task.Deref());
     if(hr.Val!=0)
     {
         throw ('ITaskService failed to register action ' + hr.Val);
+    }
+    }
+    finally
+    {
+        var owned = [registeredTask, execAction, taskAction, actionCollection, timeTrigger, unknownTrigger,
+            triggerCollection, taskSettings, principal, regInfo, task, rootFolder];
+        for (var j = 0; j < owned.length; ++j)
+        {
+            if (owned[j].Deref().Val != 0)
+            {
+                require('win-com').marshalFunctions(owned[j].Deref(), UnknownFunctions).Release(owned[j].Deref());
+            }
+        }
+        if (taskService)
+        {
+            require('win-com').marshalFunctions(taskService, UnknownFunctions).Release(taskService);
+        }
     }
 }
 

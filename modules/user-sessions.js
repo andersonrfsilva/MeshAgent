@@ -194,28 +194,30 @@ function UserSessions()
             var ret = null;
             var name = this._marshal.CreateVariable(1024);
             var domain = this._marshal.CreateVariable(1024);
-            var nameDomainLength = this._marshal.CreateVariable(4); nameDomainLength.toBuffer().writeUInt32LE(1024);
+            var nameLength = this._marshal.CreateVariable(4); nameLength.toBuffer().writeUInt32LE(512);
+            var domainLength = this._marshal.CreateVariable(4); domainLength.toBuffer().writeUInt32LE(512);
             var bufferLength = this._marshal.CreateVariable(4);
             var sidtype = this._marshal.CreateVariable(4);
             var tokenuser = 0;
             var token = this._marshal.CreatePointer();
 
-            var h = this._kernel32.OpenProcess(PROCESS_QUERY_INFORMATION, 1, pid);
+            var h = this._kernel32.OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
             if (h.Val == 0) { throw ('Failed to query process id: ' + pid); }
 
+            try
+            {
             if(this._advapi.OpenProcessToken(h, TOKEN_QUERY, token).Val==0)
             {
-                this._kernel32.CloseHandle(h);
                 throw ('Failed to Query Process Token for pid: ' + pid);
             }
 
             var tsid = this._marshal.CreateVariable(4);
-            this._advapi.GetTokenInformation(token.Deref(), TokenSessionId, tsid, 4, bufferLength);
+            if (this._advapi.GetTokenInformation(token.Deref(), TokenSessionId, tsid, 4, bufferLength).Val == 0) { throw ('Internal Error'); }
             this._advapi.GetTokenInformation(token.Deref(), TokenUser, tokenuser, 0, bufferLength);
             tokenuser = this._marshal.CreateVariable(bufferLength.toBuffer().readUInt32LE());
 
             if (this._advapi.GetTokenInformation(token.Deref(), TokenUser, tokenuser, bufferLength.toBuffer().readUInt32LE(), bufferLength).Val == 0) { throw ('Internal Error'); }
-            if(this._advapi.LookupAccountSidW(0, tokenuser.Deref(), name, nameDomainLength, domain, nameDomainLength, sidtype).Val == 0)
+            if(this._advapi.LookupAccountSidW(0, tokenuser.Deref(), name, nameLength, domain, domainLength, sidtype).Val == 0)
             {
                 throw ('Lookup Error');
             }
@@ -225,8 +227,12 @@ function UserSessions()
                 ret = { name: name.Wide2UTF8, domain: domain.Wide2UTF8, tsid: tsid.toBuffer().readUInt32LE() };
             }
 
-            this._kernel32.CloseHandle(token.Deref());
-            this._kernel32.CloseHandle(h);
+            }
+            finally
+            {
+                if (token.Deref().Val != 0) { this._kernel32.CloseHandle(token.Deref()); }
+                this._kernel32.CloseHandle(h);
+            }
             return (ret);
         };
 
@@ -253,13 +259,20 @@ function UserSessions()
 
             if (this._wts.WTSQuerySessionInformationW(0, sessionId, attr, buffer, bytesReturned).Val == 0)
             {
-                throw ('Error calling WTSQuerySessionInformationW: ' + this._kernel32.GetLastError.Val);
+                var code = this._kernel32.GetLastError().Val;
+                var error = new Error('Error calling WTSQuerySessionInformationW: ' + code);
+                error.code = code;
+                throw error;
             }
 
-            var retVal = buffer.Deref().Wide2UTF8;
-
-            this._wts.WTSFreeMemory(buffer.Deref());
-            return (retVal);
+            try
+            {
+                return buffer.Deref().Wide2UTF8;
+            }
+            finally
+            {
+                this._wts.WTSFreeMemory(buffer.Deref());
+            }
         };
         this.consoleUid = function consoleUid()
         {
@@ -285,6 +298,8 @@ function UserSessions()
                 throw ('Error calling WTSEnumerateSessionsA: ' + this._kernel32.GetLastError().Val);
             }
 
+            try
+            {
             for (var i = 0; i < count.toBuffer().readUInt32LE() ; ++i)
             {
                 var info = pinfo.Deref().Deref(i * (this._marshal.PointerSize == 4 ? 12 : 24), this._marshal.PointerSize == 4 ? 12 : 24);
@@ -292,13 +307,25 @@ function UserSessions()
                 j.StationName = info.Deref(this._marshal.PointerSize == 4 ? 4 : 8, this._marshal.PointerSize).Deref().String;
                 j.State = this.SessionStates[info.Deref(this._marshal.PointerSize == 4 ? 8 : 16, 4).toBuffer().readUInt32LE()];
                 if (j.State == 'Active') {
-                    j.Username = this.getSessionAttribute(j.SessionId, this.InfoClass.WTSUserName);
-                    j.Domain = this.getSessionAttribute(j.SessionId, this.InfoClass.WTSDomainName);
+                    try
+                    {
+                        j.Username = this.getSessionAttribute(j.SessionId, this.InfoClass.WTSUserName);
+                        j.Domain = this.getSessionAttribute(j.SessionId, this.InfoClass.WTSDomainName);
+                    }
+                    catch (error)
+                    {
+                        if (error.code === 7022) { continue; } // The session disappeared after enumeration.
+                        throw error;
+                    }
                 }
                 retVal[j.SessionId] = j;
             }
 
-            this._wts.WTSFreeMemory(pinfo.Deref());
+            }
+            finally
+            {
+                this._wts.WTSFreeMemory(pinfo.Deref());
+            }
 
             Object.defineProperty(retVal, 'Active', { value: showActiveOnly(retVal) });
             if (cb) { cb(retVal); }

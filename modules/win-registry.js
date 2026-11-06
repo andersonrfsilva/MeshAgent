@@ -126,7 +126,7 @@ function windows_registry()
                 var achValue = this._marshal.CreateVariable(32768);
                 var achValueSize = this._marshal.CreateVariable(4);
                 var nameSize = this._marshal.CreateVariable(4);
-                var achClassSize = this._marshal.CreateVariable(4); achClassSize.toBuffer().writeUInt32LE(1024);
+                var achClassSize = this._marshal.CreateVariable(4); achClassSize.toBuffer().writeUInt32LE(512);
                 var numSubKeys = this._marshal.CreateVariable(4);
                 var numValues = this._marshal.CreateVariable(4);
                 var longestSubkeySize = this._marshal.CreateVariable(4);
@@ -142,20 +142,23 @@ function windows_registry()
                 if (retVal.Val != 0) { throw ('RegQueryInfoKeyW() returned error: ' + retVal.Val); }
                 for(var i = 0; i < numSubKeys.toBuffer().readUInt32LE(); ++i)
                 {
-                    nameSize.toBuffer().writeUInt32LE(1024);
+                    nameSize.toBuffer().writeUInt32LE(512);
                     retVal = this._AdvApi.RegEnumKeyExW(h.Deref(), i, achKey, nameSize, 0, 0, 0, lastWriteTime);
                     if(retVal.Val == 0)
                     {
                         result.subkeys.push(achKey.Wide2UTF8);
                     }
+                    else { throw ('RegEnumKeyExW() returned error: ' + retVal.Val); }
                 }
                 for (var i = 0; i < numValues.toBuffer().readUInt32LE() ; ++i)
                 {
-                    achValueSize.toBuffer().writeUInt32LE(32768);
-                    if(this._AdvApi.RegEnumValueW(h.Deref(), i, achValue, achValueSize, 0, 0, 0, 0).Val == 0)
+                    achValueSize.toBuffer().writeUInt32LE(16384);
+                    retVal = this._AdvApi.RegEnumValueW(h.Deref(), i, achValue, achValueSize, 0, 0, 0, 0);
+                    if(retVal.Val == 0)
                     {
                         result.values.push(achValue.Wide2UTF8);
                     }
+                    else { throw ('RegEnumValueW() returned error: ' + retVal.Val); }
                 }
                 return (result);
             }
@@ -186,7 +189,7 @@ function windows_registry()
         }
 
         var achClass = this._marshal.CreateVariable(1024);
-        var achClassSize = this._marshal.CreateVariable(4); achClassSize.toBuffer().writeUInt32LE(1024);
+        var achClassSize = this._marshal.CreateVariable(4); achClassSize.toBuffer().writeUInt32LE(512);
         var numSubKeys = this._marshal.CreateVariable(4);
         var numValues = this._marshal.CreateVariable(4);
         var longestSubkeySize = this._marshal.CreateVariable(4);

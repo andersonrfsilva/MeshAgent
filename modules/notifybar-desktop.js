@@ -60,7 +60,7 @@ const STM_SETIMAGE = 0x0172;
 const STM_GETIMAGE = 0x0173;
 const IMAGE_BITMAP = 0;
 const SmoothingModeAntiAlias = 5;
-const InterpolationModeBicubic = 8;
+const InterpolationModeBicubic = 7;
 
 const BS_BITMAP = 0x00000080;
 const BS_PUSHBUTTON = 0x00000000;
@@ -87,15 +87,18 @@ const SWP_NOMOVE = 0x0002;
 const WS_SIZEBOX = 0x00040000;
 
 
-var SHM, gdip;
+var SHM, gdip, gdi32;
 
 if (process.platform == 'win32')
 {
     SHM = GM.CreateNativeProxy('Shlwapi.dll');
     SHM.CreateMethod('SHCreateMemStream');
+    gdi32 = GM.CreateNativeProxy('gdi32.dll');
+    gdi32.CreateMethod('DeleteObject');
 
     gdip = GM.CreateNativeProxy('Gdiplus.dll');
     gdip.CreateMethod('GdipBitmapSetResolution');
+    gdip.GdipBitmapSetResolution._callType = 0x80000003; // REAL arguments are passed by address to the typed native handler.
     gdip.CreateMethod('GdipCreateBitmapFromStream');
     gdip.CreateMethod('GdipCreateBitmapFromScan0');
     gdip.CreateMethod('GdipCreateHBITMAPFromBitmap');
@@ -104,6 +107,7 @@ if (process.platform == 'win32')
     gdip.CreateMethod('GdipFree');
     gdip.CreateMethod('GdipLoadImageFromStream');
     gdip.CreateMethod('GdipGetImageGraphicsContext');
+    gdip.CreateMethod('GdipDeleteGraphics');
     gdip.CreateMethod('GdipGetImageHorizontalResolution');
     gdip.CreateMethod('GdipGetImagePixelFormat');
     gdip.CreateMethod('GdipGetImageVerticalResolution');
@@ -152,52 +156,63 @@ function gdip_RGB(r, g, b)
 function getScaledImage(b64, width, height, options)
 {
     if (!options) { options = {}; }
-    var startupinput = require('_GenericMarshal').CreateVariable(24);
-    var gdipToken = require('_GenericMarshal').CreatePointer();
-
+    var startupinput = GM.CreateVariable(24);
+    var gdipToken = GM.CreatePointer();
+    var started = false;
+    var istream = null, pimage = null, nb = null, graphics = null;
+    var imageOut = GM.CreatePointer(), bitmapOut = GM.CreatePointer();
+    var scaledhbitmap = GM.CreatePointer(), graphicsOut = GM.CreatePointer();
     startupinput.toBuffer().writeUInt32LE(1);
-    gdip.GdiplusStartup(gdipToken, startupinput, 0);
-
-    var raw = Buffer.from(b64, 'base64');
-    var nbuff = require('_GenericMarshal').CreateVariable(raw.length);
-    raw.copy(nbuff.toBuffer());
-    var istream = SHM.SHCreateMemStream(nbuff, raw.length);
-
-    var pimage = require('_GenericMarshal').CreatePointer();
-    var hbitmap = require('_GenericMarshal').CreatePointer();
-    var status = gdip.GdipCreateBitmapFromStream(istream, pimage);
-    status = gdip.GdipCreateHBITMAPFromBitmap(pimage.Deref(), hbitmap, RGB(0, 54, 105)); 
-    if (status.Val == 0)
+    try
     {
+        if (gdip.GdiplusStartup(gdipToken, startupinput, 0).Val != 0) { return (null); }
+        started = true;
+        var raw = Buffer.from(b64, 'base64');
+        var nbuff = GM.CreateVariable(raw.length);
+        raw.copy(nbuff.toBuffer());
+        istream = SHM.SHCreateMemStream(nbuff, raw.length);
+        if (istream.Val == 0) { istream = null; return (null); }
+        if (gdip.GdipCreateBitmapFromStream(istream, imageOut).Val != 0) { return (null); }
+        pimage = imageOut.Deref();
         var format = GM.CreateVariable(4);
-        console.info1('PixelFormatStatus: ' + gdip.GdipGetImagePixelFormat(pimage.Deref(), format).Val);
-        console.info1('PixelFormat: ' + format.toBuffer().readInt32LE());
-        var nb = GM.CreatePointer();
-
-        console.info1('FromScan0: ' + gdip.GdipCreateBitmapFromScan0(width, height, 0, format.toBuffer().readInt32LE(), 0, nb).Val);
-
+        if (gdip.GdipGetImagePixelFormat(pimage, format).Val != 0) { return (null); }
+        if (gdip.GdipCreateBitmapFromScan0(width, height, 0, format.toBuffer().readInt32LE(), 0, bitmapOut).Val != 0) { return (null); }
+        nb = bitmapOut.Deref();
         var REAL_h = GM.CreateVariable(4);
         var REAL_w = GM.CreateVariable(4);
-        console.info1('GetRes_W: ' + gdip.GdipGetImageHorizontalResolution(pimage.Deref(), REAL_w).Val);
-        console.info1('GetRes_H: ' + gdip.GdipGetImageVerticalResolution(pimage.Deref(), REAL_h).Val);
-        console.info1('Source DPI: ' + REAL_w.toBuffer().readFloatLE() + ' X ' + REAL_h.toBuffer().readFloatLE());
-        console.info1('SetRes: ' + gdip.GdipBitmapSetResolution(nb.Deref(), REAL_w.toBuffer().readFloatLE(), REAL_h.toBuffer().readFloatLE()).Val);
-
-        var graphics = GM.CreatePointer();
-        console.info1('GdipGetImageGraphicsContext: ' + gdip.GdipGetImageGraphicsContext(nb.Deref(), graphics).Val);
-        console.info1('GdipSetSmoothingMode: ' + gdip.GdipSetSmoothingMode(graphics.Deref(), SmoothingModeAntiAlias).Val);
-        console.info1('InterpolationModeBicubic: ' + gdip.GdipSetInterpolationMode(graphics.Deref(), InterpolationModeBicubic).Val);
-        console.info1('DrawImage: ' + gdip.GdipDrawImageRectI(graphics.Deref(), pimage.Deref(), 0, 0, width, height).Val);
-
-        var scaledhbitmap = GM.CreatePointer();
+        if (gdip.GdipGetImageHorizontalResolution(pimage, REAL_w).Val != 0) { return (null); }
+        if (gdip.GdipGetImageVerticalResolution(pimage, REAL_h).Val != 0) { return (null); }
+        if (gdip.GdipBitmapSetResolution(nb, REAL_w, REAL_h).Val != 0) { return (null); }
+        if (gdip.GdipGetImageGraphicsContext(nb, graphicsOut).Val != 0) { return (null); }
+        graphics = graphicsOut.Deref();
+        if (gdip.GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias).Val != 0) { return (null); }
+        if (gdip.GdipSetInterpolationMode(graphics, InterpolationModeBicubic).Val != 0) { return (null); }
+        if (gdip.GdipDrawImageRectI(graphics, pimage, 0, 0, width, height).Val != 0) { return (null); }
         //console.info1('GetScaledHBITMAP: ' + gdip.GdipCreateHBITMAPFromBitmap(nb.Deref(), scaledhbitmap, options.background).Val);
-        console.info1('GetScaledHBITMAP: ' + gdip.GdipCreateHBITMAPFromBitmap(nb.Deref(), scaledhbitmap, options.background == null ? gdip_RGB(0, 54, 105) : gdip_RGB(options.background)).Val);
-        console.info1('ImageDispose: ' + gdip.GdipDisposeImage(pimage.Deref()).Val);
-        scaledhbitmap._token = gdipToken;
+        if (gdip.GdipCreateHBITMAPFromBitmap(nb, scaledhbitmap, options.background == null ? gdip_RGB(0, 54, 105) : gdip_RGB(options.background)).Val != 0) { return (null); }
         return (scaledhbitmap);
     }
-    
-    return (null);
+    finally
+    {
+        if (graphics != null) { gdip.GdipDeleteGraphics(graphics); }
+        if (nb != null) { gdip.GdipDisposeImage(nb); }
+        if (pimage != null) { gdip.GdipDisposeImage(pimage); }
+        if (istream != null) { GM.MarshalFunctions(istream.Deref(), ['QueryInterface', 'AddRef', 'Release']).Release(istream); }
+        if (started) { gdip.GdiplusShutdown(gdipToken.Deref()); }
+    }
+}
+
+function windows_notifybar_releaseImages()
+{
+    var names = ['_icon', '_pin1', '_pin2'];
+    for (var i = 0; i < names.length; ++i)
+    {
+        if (this[names[i]] != null)
+        {
+            gdi32.DeleteObject(this[names[i]].Deref());
+            delete this[names[i]];
+        }
+    }
 }
 
 function windows_notifybar_check(title, tsid, options)
@@ -216,7 +231,8 @@ function windows_notifybar_system(title, tsid, options)
     var ret = {};
     if (!options) { options = {}; }
 
-    var script = Buffer.from("require('notifybar-desktop').DefaultPinned=" + require('notifybar-desktop').DefaultPinned + ";require('notifybar-desktop').MaxWidth=" + require('notifybar-desktop').MaxWidth + ";require('notifybar-desktop')(" + JSON.stringify(title) + ", " + JSON.stringify(options) + ").on('close', function(){process._exit();});require('DescriptorEvents').addDescriptor(require('util-descriptors').getProcessHandle(" + process.pid + ")).on('signaled', function(){process._exit();});").toString('base64');
+    // Keep the native handle anchored until its wait is removed, including child shutdown.
+    var script = Buffer.from("require('notifybar-desktop').DefaultPinned=" + require('notifybar-desktop').DefaultPinned + ";require('notifybar-desktop').MaxWidth=" + require('notifybar-desktop').MaxWidth + ";var descriptors=require('DescriptorEvents');var parentHandle=require('util-descriptors').getProcessHandle(" + process.pid + ");function releaseParent(){if(parentHandle){descriptors.removeDescriptor(parentHandle);parentHandle.close();parentHandle=null;}}function finish(){releaseParent();process._exit();}if(!parentHandle){process._exit();}else{try{process.once('exit',releaseParent);descriptors.addDescriptor(parentHandle).on('signaled',finish);require('notifybar-desktop')(" + JSON.stringify(title) + ", " + JSON.stringify(options) + ").on('close',finish);}catch(e){releaseParent();throw e;}}").toString('base64');
 
     require('events').EventEmitter.call(ret, true)
         .createEvent('close')
@@ -252,7 +268,7 @@ function windows_notifybar_local(title, bar_options)
         {
             for (var i = 0; i < this._pumps.length; ++i)
             {
-                this._pumps[i].removeAllListeners('exit');
+                this._pumps[i].removeListener('exit', this._pumps[i]._notifybarExit);
                 this._pumps[i].close();
             }
             this._pumps = [];
@@ -381,11 +397,12 @@ function windows_notifybar_local(title, bar_options)
                     this.pump._addAsyncMethodCall(this.pump._user32.SetCursor.async, [cs]);
                 }).parentPromise.pump = this;
             });
-            this.notifybar._pumps.peek().on('exit', function (h)
-            {             
+            this.notifybar._pumps.peek().on('exit', windows_notifybar_releaseImages);
+            this.notifybar._pumps.peek().on('exit', this.notifybar._pumps.peek()._notifybarExit = function (h)
+            {
                 for (var i = 0; i < this.notifybar._pumps.length; ++i)
                 {
-                    this.notifybar._pumps[i].removeAllListeners('exit');
+                    this.notifybar._pumps[i].removeListener('exit', this.notifybar._pumps[i]._notifybarExit);
                     this.notifybar._pumps[i].close();
                 }
                 this.notifybar.emit('close');

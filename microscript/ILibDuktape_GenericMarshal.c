@@ -107,6 +107,7 @@ typedef PTRSIZE(APICALLTYPE *C20)(PTRSIZE V1, VARIANT V2, VARIANT V3, VARIANT V4
 
 typedef uintptr_t(__stdcall *Z1)(uintptr_t V1, uintptr_t V2, uintptr_t V3, uintptr_t V4, VARIANT V5, VARIANT V6, uintptr_t V7, VARIANT V8, uintptr_t V9);
 typedef uintptr_t(__stdcall *Z2)(uintptr_t V1, VARIANT V2, uintptr_t V3);
+typedef int(__stdcall *Z3)(uintptr_t V1, float V2, float V3);
 
 #endif
 
@@ -133,6 +134,14 @@ uintptr_t ILibDuktape_GenericMarshal_MethodInvoke_CustomEx(int parms, void *fptr
 			{
 				if (check) { return(1); }
 				retVal = ((Z2)fptr)(vars[0], ((VARIANT*)vars[1])[0], vars[2]);
+			}
+			break;
+		case 3:
+			if (parms == 3)
+			{
+				if (check) { return(1); }
+				// GDI+ REAL arguments must use floating-point registers on x64.
+				retVal = ((Z3)fptr)(vars[0], *((float*)vars[1]), *((float*)vars[2]));
 			}
 			break;
 #endif
@@ -1700,8 +1709,8 @@ duk_ret_t ILibDuktape_GenericMarshal_MethodInvoke(duk_context *ctx)
 #ifndef WIN32
 	ILibDuktape_GenericMarshal_CallTypes calltypes = ILibDuktape_GenericMarshal_CallTypes_DEFAULT;
 #else
-	ILibDuktape_GenericMarshal_CallTypes calltypes = Duktape_GetIntPropertyValue(ctx, -1, "_callType", ILibDuktape_GenericMarshal_CallTypes_DEFAULT);
-	if (sizeof(void*) != 4) { calltypes = ILibDuktape_GenericMarshal_CallTypes_DEFAULT; }
+	ILibDuktape_GenericMarshal_CallTypes calltypes = (uint32_t)Duktape_GetInt64PropertyValue(ctx, -1, "_callType", ILibDuktape_GenericMarshal_CallTypes_DEFAULT);
+	if (sizeof(void*) != 4 && (calltypes & ILibDuktape_GenericMarshal_CUSTOM_HANDLER) == 0) { calltypes = ILibDuktape_GenericMarshal_CallTypes_DEFAULT; }
 #endif
 	PTRSIZE *vars = spawnThread == 0 ? ILibMemory_AllocateA(sizeof(PTRSIZE)*parms) : ILibMemory_SmartAllocateEx(sizeof(PTRSIZE)*parms, 6 * sizeof(void*));
 	duk_get_prop_string(ctx, -1, "_address");		// [func][addr]
@@ -2029,7 +2038,7 @@ void* ILibDuktape_GlobalGenericCallback_Process(int numParms, ...)
 {
 	void *retVal = NULL;
 	PTRSIZE v;
-	Duktape_GlobalGeneric_Data *user;
+	Duktape_GlobalGeneric_Data *user = NULL;
 #ifdef WIN32
 	Duktape_GlobalGeneric_DispatcherData *windispatch = NULL;
 #endif

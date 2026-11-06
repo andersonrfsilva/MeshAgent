@@ -130,6 +130,11 @@ function WinCrypto()
     this._Crypt32.CreateMethod('CertCreateCertificateContext');
     this._Crypt32.CreateMethod('CertCreateSelfSignCertificate');
     this._Crypt32.CreateMethod('CryptAcquireCertificatePrivateKey');
+    this._Crypt32.CreateMethod('CertFreeCertificateContext');
+    this._Ncrypt = this._marshal.CreateNativeProxy('Ncrypt.dll');
+    this._Ncrypt.CreateMethod('NCryptFreeObject');
+    this._Advapi32 = this._marshal.CreateNativeProxy('Advapi32.dll');
+    this._Advapi32.CreateMethod('CryptReleaseContext');
     this._Crypt32.CreateMethod('CryptDecodeObject');
     this._Crypt32.CreateMethod('CryptDecodeObjectEx');
     this._Crypt32.CreateMethod('CryptEncodeObject');
@@ -285,21 +290,36 @@ function WinCrypto()
         expiration.toBuffer().writeUInt16LE(year, 0);
 
         var pCert = this._Crypt32.CertCreateSelfSignCertificate(0, blob, 0, keyProvider, cryptAlgorithm, 0, expiration, ext ? ext : 0);
-        if (pCert.Val == 0) {
-            console.log('Error Code = ' + this._Kernel32.GetLastError().Val);
-        }
-        console.log('pCert = ' + pCert.Val);
-
-        var privateKey = this._marshal.CreatePointer();
-        var keyspec = this._marshal.CreateVariable(4);
-        var needFree = this._marshal.CreateVariable(4);
-
-        if(pCert.Val != 0)
+        if (pCert.Val == 0) { throw ('Error creating certificate: ' + this._Kernel32.GetLastError().Val); }
+        pCert.parent = this;
+        pCert._closed = false;
+        pCert.close = function close()
         {
+            if (this._closed) { return; }
+            this._closed = true;
+            try
+            {
+                if (this.privateKey && this.privateKey.Val != 0 && this.privateKey.needFree)
+                {
+                    if (this.privateKey.keySpec == 0xffffffff) { this.parent._Ncrypt.NCryptFreeObject(this.privateKey); }
+                    else { this.parent._Advapi32.CryptReleaseContext(this.privateKey, 0); }
+                }
+            }
+            finally { this.parent._Crypt32.CertFreeCertificateContext(this); }
+        };
+        try
+        {
+            pCert.prependOnceListener('~', function () { this.close(); });
+            var privateKey = this._marshal.CreatePointer();
+            var keyspec = this._marshal.CreateVariable(4);
+            var needFree = this._marshal.CreateVariable(4);
             var keyResult = this._Crypt32.CryptAcquireCertificatePrivateKey(pCert, 0, 0, privateKey, keyspec, needFree);
+            if (keyResult.Val == 0) { throw ('Error acquiring certificate private key: ' + this._Kernel32.GetLastError().Val); }
             pCert.privateKey = privateKey.Deref();
             pCert.privateKey.keySpec = keyspec.toBuffer().readUInt32LE();
             pCert.privateKey.needFree = needFree.toBuffer().readUInt32LE();
+            pCert.privateKey._owner = pCert;
+            if (pCert.privateKey.Val == 0) { throw ('Error acquiring certificate private key: NULL handle'); }
             console.log('keyResult=' + keyResult.Val);
             console.log('NeedFree=' + needFree.toBuffer().readUInt32LE());
             console.log('KeySpec=' + keyspec.toBuffer().readUInt32LE());
@@ -309,19 +329,47 @@ function WinCrypto()
             var signatureAlgorithm = certInfo.Deref(this._marshal.PointerSize == 4 ? 12 : 24, this._marshal.PointerSize);
             var publicKeyInfo = certInfo.Deref(this._marshal.PointerSize == 4 ? 56 : 96, this._marshal.PointerSize == 4 ? 24 : 48);
             var keyAlgorithm = publicKeyInfo.Deref(0, this._marshal.PointerSize == 4 ? 12 : 24);
-            var keyLen = publicKeyInfo.Deref(this._marshal.PointerSize == 4 ? 12 : 16, 4).toBuffer().readUInt32LE();
+            var keyLen = publicKeyInfo.Deref(this._marshal.PointerSize == 4 ? 12 : 24, 4).toBuffer().readUInt32LE();
 
             var key = publicKeyInfo.Deref(this._marshal.PointerSize == 4 ? 16 : 32, this._marshal.PointerSize).Deref(keyLen);
-            pCert.publicKey = key.toBuffer();
-            pCert.publicKey._key = key;
+            pCert.publicKey = Buffer.alloc(keyLen);
+            key.toBuffer().copy(pCert.publicKey);
             pCert.publicKey.oid = keyAlgorithm.Deref().String;
-            pCert.SubjectPublicKeyInfo = publicKeyInfo;
-            pCert.Subject = certInfo.Deref(this._marshal.PointerSize == 4 ? 48 : 80, this._marshal.PointerSize == 4 ? 112 : 208);
+            // Copy pointer-bearing structures and their targets so retained views survive close().
+            var marshal = this._marshal;
+            function copyBlob(source, size)
+            {
+                var copy = marshal.CreateVariable(size);
+                source.toBuffer().copy(copy.toBuffer());
+                var length = source.Deref(0, 4).toBuffer().readUInt32LE();
+                if (length != 0)
+                {
+                    copy._data = marshal.CreateVariable(length);
+                    source.Deref(marshal.PointerSize, marshal.PointerSize).Deref(length).toBuffer().copy(copy._data.toBuffer());
+                    copy._data.pointerBuffer().copy(copy.toBuffer(), marshal.PointerSize);
+                }
+                else { copy.Deref(marshal.PointerSize, marshal.PointerSize).toBuffer().fill(0); }
+                return (copy);
+            }
+            pCert.Subject = copyBlob(certInfo.Deref(this._marshal.PointerSize == 4 ? 48 : 80, this._marshal.PointerSize * 2), this._marshal.PointerSize * 2);
+            pCert.SubjectPublicKeyInfo = this._marshal.CreateVariable(this._marshal.PointerSize == 4 ? 24 : 48);
+            publicKeyInfo.toBuffer().copy(pCert.SubjectPublicKeyInfo.toBuffer());
+            pCert.SubjectPublicKeyInfo._oid = this._marshal.CreateVariable(pCert.publicKey.oid);
+            pCert.SubjectPublicKeyInfo._oid.pointerBuffer().copy(pCert.SubjectPublicKeyInfo.toBuffer());
+            pCert.SubjectPublicKeyInfo._parameters = copyBlob(keyAlgorithm.Deref(this._marshal.PointerSize, this._marshal.PointerSize * 2), this._marshal.PointerSize * 2);
+            pCert.SubjectPublicKeyInfo._parameters.toBuffer().copy(pCert.SubjectPublicKeyInfo.toBuffer(), this._marshal.PointerSize);
+            pCert.SubjectPublicKeyInfo._key = copyBlob(publicKeyInfo.Deref(this._marshal.PointerSize == 4 ? 12 : 24, this._marshal.PointerSize == 4 ? 12 : 24), this._marshal.PointerSize == 4 ? 12 : 24);
+            pCert.SubjectPublicKeyInfo._key.toBuffer().copy(pCert.SubjectPublicKeyInfo.toBuffer(), this._marshal.PointerSize == 4 ? 12 : 24);
             console.log('PublicKey/OID: ' + pCert.publicKey.oid);
         }
-        pCert.parent = this;
+        catch (error)
+        {
+            pCert.close();
+            throw (error);
+        }
         pCert.signMessage = function signMessage(message, options)
         {
+            if (this._closed) { throw ('Certificate is closed'); }
             var crypto = this.parent;
             var signMessagePara = crypto._marshal.CreateVariable(crypto._marshal.PointerSize == 4 ? 68 : 120);
             var cbSize = signMessagePara.Deref(0, 4);
@@ -626,6 +674,7 @@ function WinCrypto()
     
     this.SignCertificate = function SignCertificate(signingCert, certinfo)
     {
+        if (signingCert._closed) { throw ('Certificate is closed'); }
         var sig = this._marshal.CreateVariable(this._marshal.PointerSize == 4 ? 12 : 24);
         sig.oid = this._marshal.CreateVariable(CRYPT_ALGORITHMS.SHA1);
         sig.oid.pointerBuffer().copy(sig.Deref(0, this._marshal.PointerSize).toBuffer());
@@ -647,6 +696,7 @@ function WinCrypto()
     };
     this.SignCertRequest_old = function SignCertRequest_old(signingCert, publicKeyInfo)
     {
+        if (signingCert._closed) { throw ('Certificate is closed'); }
         //var certRequestInfo = this.MakeCertRequestInfo(publicKeyInfo.subject, publicKeyInfo);
         var certRequestInfo = this._marshal.CreateVariable(this._marshal.PointerSize == 4 ? 44 : 88);
         certRequestInfo.subject = certRequestInfo.Deref(this._marshal.PointerSize == 4 ? 4 : 8, this._marshal.PointerSize == 4 ? 8 : 16);

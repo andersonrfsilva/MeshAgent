@@ -189,9 +189,13 @@ function getLibc()
 
 //
 // Windows helper function to fetch a HANDLE to the specified process
+// Returns null on failure, otherwise the original native-marshalling object.
+// The caller owns the handle: remove descriptor waits before close(); finalization is a backup.
+// close() is idempotent. Do not pass the handle to native APIs after closing it.
 //
 function win_getProcessHandle(pid)
 {
+    var handle = null;
     try
     {
         if(!this.kernel32)
@@ -202,13 +206,30 @@ function win_getProcessHandle(pid)
             //
             this.kernel32 = require('_GenericMarshal').CreateNativeProxy('kernel32.dll');
             this.kernel32.CreateMethod('OpenProcess');  
+            this.kernel32.CreateMethod('CloseHandle');
         }
 
         // This will return a HANDLE to the specified prcoess
-        return (this.kernel32.OpenProcess(SYNCHRONIZE, 0, pid));
+        handle = this.kernel32.OpenProcess(SYNCHRONIZE, 0, pid);
+        if (handle == null || handle.Val == 0) { return (null); }
+        handle._kernel32 = this.kernel32;
+        handle._closed = false;
+        handle.close = function close()
+        {
+            if (this._closed) { return; }
+            this._closed = true;
+            this._kernel32.CloseHandle(this);
+        };
+        handle.prependOnceListener('~', function () { this.close(); });
+        return (handle);
     }
     catch(e)
     {
+        if (handle != null && handle.Val != 0 && !handle._closed)
+        {
+            handle._closed = true;
+            try { this.kernel32.CloseHandle(handle); } catch (closeError) { }
+        }
         return (null);
     }
 }
