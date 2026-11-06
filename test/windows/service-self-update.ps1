@@ -6,7 +6,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $name = 'ma-031-MeshTest'
-$directory = Join-Path $Root 'service & % ! ç'
+$fixtureRoot = 'C:\Program Files\ma-031'
+$directory = Join-Path $fixtureRoot 'service & % ! ç'
 $target = Join-Path $directory 'MeshService64.exe'
 $fixture = (Join-Path $Root 'test\windows\service-self-update.js').Replace('\', '/')
 $build = Join-Path $Root 'Release\MeshService64.exe'
@@ -16,9 +17,8 @@ function Assert($condition, $message) { if (!$condition) { throw $message } }
 function Invoke-Fixture([string]$action, [string]$candidate = '', [string]$executable = $build) {
     @{ action = $action; directory = $directory; candidate = $candidate; target = $target } |
         ConvertTo-Json -Compress | Set-Content -Encoding UTF8 'C:\build\ma-031-case.json'
-    $command = '@echo off' + "`r`n" + '"' + $executable + '" -exec "eval(require(''fs'').readFileSync(''' + $fixture + ''').toString())" > C:\build\ma-031-fixture.log 2>&1' + "`r`n" + 'set RESULT=%ERRORLEVEL%' + "`r`n" + 'type C:\build\ma-031-fixture.log' + "`r`n" + 'exit /b %RESULT%'
-    Set-Content -Encoding ASCII 'C:\build\ma-031-fixture.cmd' $command
-    & 'C:\build\ma-031-fixture.cmd'
+    # The caller's ma-031-live.cmd or ma-031-unit.cmd already owns output redirection.
+    & $executable -exec "eval(require('fs').readFileSync('$fixture').toString())"
     Assert ($LASTEXITCODE -eq 0) "Fixture $action failed: $LASTEXITCODE"
 }
 function Wait-For([scriptblock]$test, [string]$description, [int]$seconds = 45) {
@@ -41,7 +41,7 @@ try {
     Invoke-Fixture 'Unit'
     if ($Case -eq 'Unit') { exit 0 }
     Assert (!(Get-Service -Name $name -ErrorAction SilentlyContinue)) 'Refusing existing test service'
-    Assert (!(Test-Path -LiteralPath $directory)) 'Refusing existing fixture directory'
+    Assert (!(Test-Path -LiteralPath $fixtureRoot)) 'Refusing existing fixture directory'
     $oldHash = Hash $OldBuild
     $newHash = Hash $NewBuild
     Assert ($oldHash -ne $newHash) 'Two distinct actual builds are required'
@@ -71,6 +71,7 @@ try {
     $lock = [IO.File]::Open($target, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     try {
         Invoke-Fixture 'Update' $candidate
+        Invoke-Fixture 'Reject' $candidate
         Wait-For { (Test-Path -LiteralPath ($target + '.update.log')) -and ((Get-Content -LiteralPath ($target + '.update.log') -Raw) -match 'FAILED:') } 'locked target rollback'
         Wait-For { (Service-State).State -eq 'Running' } 'old service restarted'
         Assert ((Hash $target) -eq $oldHash) 'Locked target changed hash'
@@ -80,21 +81,52 @@ try {
     Write-Output 'PASS: locked destination preserved; old service restarted; concurrent transaction rejected'
     Clear-Evidence
 
+    Invoke-Fixture 'Update' $candidate
+    try {
+        & sc.exe config $name start= disabled
+        Assert ($LASTEXITCODE -eq 0) 'Disable only test service'
+        Wait-For { (Get-Content -LiteralPath ($target + '.update.log') -Raw) -match 'rollback failed:' } 'SCM start failure rollback'
+        Assert ((Hash $target) -eq $oldHash) 'SCM failure did not restore old binary'
+        Assert (Test-Path -LiteralPath $candidate) 'SCM failure deleted candidate'
+        Write-Output 'PASS: SCM start denied; old binary restored; explicit rollback failure retained'
+    } finally {
+        & sc.exe config $name start= demand
+        Assert ($LASTEXITCODE -eq 0) 'Restore test service start type'
+        Start-Service -Name $name
+        Wait-For { (Service-State).State -eq 'Running' } 'old service recovery'
+    }
+    Clear-Evidence
+
     foreach ($suffix in @('.update', '.update.exe')) {
         $candidate = Join-Path $directory ('MeshService64' + $suffix)
         $source = if ($suffix -eq '.update') { $NewBuild } else { $OldBuild }
         $expectedHash = Hash $source
         Copy-Item -LiteralPath $source -Destination $candidate -Force
         $oldPid = (Service-State).ProcessId
-        $watcher = Register-WmiEvent -Query 'SELECT * FROM Win32_ProcessStartTrace' -SourceIdentifier 'ma-031-process-start'
-        # Fixture wrappers start before the baseline; only native worker descendants run inside this window.
+        Register-WmiEvent -Query 'SELECT * FROM Win32_ProcessStartTrace' -SourceIdentifier 'ma-031-process-start' | Out-Null
+        $watcher = $true
+        $existingShells = @(Get-CimInstance Win32_Process -Filter "Name='cmd.exe'")
+        $baselineShellIds = @($existingShells | ForEach-Object { $_.ProcessId })
+        $baseline = $existingShells.Count
+        $workerIds = @()
         Invoke-Fixture 'Update' $candidate
-        $baseline = @(Get-Process cmd -ErrorAction SilentlyContinue).Count
         $deadline = (Get-Date).AddSeconds(45)
         $counts = @($baseline)
+        $observedLoaded = $false
         do {
             $counts += @(Get-Process cmd -ErrorAction SilentlyContinue).Count
             $state = Service-State
+            $workers = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $candidate })
+            $workerIds += @($workers | ForEach-Object { $_.ProcessId })
+            $shells = @(Get-CimInstance Win32_Process -Filter "Name='cmd.exe'") | Select-Object ProcessId,ParentProcessId,CommandLine
+            foreach ($shell in $shells) {
+                Assert (!(($shell.ParentProcessId -eq $oldPid) -or ($workerIds -contains $shell.ParentProcessId))) 'Service or helper spawned cmd.exe'
+                Assert (!(($baselineShellIds -notcontains $shell.ProcessId) -and ($shell.CommandLine -like '*ma-031*'))) 'New ma-031 shell during update'
+            }
+            if ($workers.Count -gt 0) {
+                Assert (Test-Path -LiteralPath $candidate) 'Candidate removed while worker image loaded'
+                $observedLoaded = $true
+            }
             if (($state.State -eq 'Running') -and ($state.ProcessId -ne $oldPid) -and !(Test-Path -LiteralPath $candidate)) { break }
             Start-Sleep -Milliseconds 100
         } while ((Get-Date) -lt $deadline)
@@ -103,7 +135,9 @@ try {
         Assert (!(Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) 'Old PID still exists'
         Assert ((Hash $target) -eq $expectedHash) 'Replacement hash mismatch'
         Assert (!(Test-Path -LiteralPath $candidate)) 'Success candidate not removed'
-        Assert (@($counts | Where-Object { $_ -ne $baseline }).Count -eq 0) 'Global cmd count contaminated'
+        Assert $observedLoaded 'Did not observe the loaded worker image'
+        Assert (@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $candidate }).Count -eq 0) 'Worker survived successful cleanup'
+        Write-Output "CMD_COUNTS=$($counts -join ',') (shared VM; attribution asserted)"
         $events = @(Get-Event -SourceIdentifier 'ma-031-process-start' -ErrorAction SilentlyContinue)
         $tree = @([uint32]$oldPid, [uint32]$state.ProcessId)
         foreach ($event in $events) {
@@ -113,7 +147,6 @@ try {
         }
         Write-Output "PASS: $suffix RUNNING PID=$($state.ProcessId) SHA256=$expectedHash candidate removed; no cmd child; cmd count=$baseline"
         Unregister-Event -SourceIdentifier 'ma-031-process-start'
-        Remove-Job -Id $watcher.Id -Force
         Get-Event -SourceIdentifier 'ma-031-process-start' -ErrorAction SilentlyContinue | Remove-Event
         $watcher = $null
         Clear-Evidence
@@ -121,7 +154,6 @@ try {
 } finally {
     if ($watcher) {
         Unregister-Event -SourceIdentifier 'ma-031-process-start' -ErrorAction SilentlyContinue
-        Remove-Job -Id $watcher.Id -Force -ErrorAction SilentlyContinue
         Get-Event -SourceIdentifier 'ma-031-process-start' -ErrorAction SilentlyContinue | Remove-Event
     }
     if ($owned -and (Get-Service -Name $name -ErrorAction SilentlyContinue)) {
@@ -130,5 +162,6 @@ try {
         Assert ($LASTEXITCODE -eq 1060) 'Test service was not removed'
     }
     if ($owned -and (Test-Path -LiteralPath $directory)) { Remove-Item -LiteralPath $directory -Recurse -Force }
+    if ($owned -and (Test-Path -LiteralPath $fixtureRoot)) { Remove-Item -LiteralPath $fixtureRoot -Force }
 }
 Write-Output 'PASS: isolated service update integration and uninstall'
