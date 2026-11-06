@@ -74,10 +74,8 @@ function Toaster()
 
                     var cid;
                     retVal.options = { env: { _title: title, _caption: caption } };   // We are putting these values into the environment, becuase Powershell has an issue with passing UTF8 values otherwise
-                    for (var c1e in process.env)
-                    {
-                        retVal.options.env[c1e] = process.env[c1e];
-                    }
+                    if (process.env.SystemRoot != null) { retVal.options.env.SystemRoot = process.env.SystemRoot; }
+                    if (process.env.windir != null) { retVal.options.env.windir = process.env.windir; }
                     try
                     {
                         retVal.options.uid = tsid == null ? require('user-sessions').consoleUid() : tsid;
@@ -113,7 +111,7 @@ function Toaster()
                     retVal.child.stdin.write('$objBalloon = New-Object System.Windows.Forms.NotifyIcon\r\n');                   // Create the NotifyIcon object
                     retVal.child.stdin.write('$objBalloon.Icon = [System.Drawing.SystemIcons]::Information\r\n');               // Set the icon type
                     retVal.child.stdin.write('$objBalloon.Visible = $True\r\n');
-                    retVal.child.stdin.write('Register-ObjectEvent -InputObject $objBalloon -EventName BalloonTipClosed -Action { $objBalloon.dispose();Write-Host "<`DISMISSED`>" }') // Set an event handler for when the toast is dismissed
+                    retVal.child.stdin.write('Register-ObjectEvent -InputObject $objBalloon -EventName BalloonTipClosed -Action { $objBalloon.dispose();Write-Host "<`DISMISSED`>" }\r\n'); // Set an event handler for when the toast is dismissed
                     retVal.child.stdin.write('$objBalloon.ShowBalloonTip(10000, $env:_title, $env:_caption, 0)\r\n');           // Show the toast
                     retVal.child.timeout = setTimeout(function (c)
                     {

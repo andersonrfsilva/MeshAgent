@@ -18,6 +18,28 @@ var promise = require('promise');
 var servicemanager = require('service-manager');
 var mgr = new servicemanager();
 
+
+function xmlText(value)
+{
+    return (String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;'));
+}
+
+function powershellLiteral(value)
+{
+    return ("'" + String(value).replace(/'/g, "''") + "'");
+}
+
+function utf16le(value)
+{
+    var buffer = Buffer.alloc(value.length * 2);
+    for (var i = 0; i < value.length; ++i) { buffer.writeUInt16LE(value.charCodeAt(i), i * 2); }
+    return buffer;
+}
+
+function windowsArgument(value)
+{
+    return ('"' + String(value).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1') + '"');
+}
 //attachDebugger({ webport: 9995, wait: 1 }).then(console.log);
 
 function task()
@@ -70,7 +92,7 @@ function task()
             var pt4 = pt3[0].split('<Command>');        // pt3[0] = pt4.join('<Command>');
             var command = pt4[1];                       // pt4[1] = command;
 
-            pt4[1] = action;
+            pt4[1] = xmlText(action);
             pt3[0] = pt4.join('<Command>');
             xElement = pt3.join('</Command>');
 
@@ -78,31 +100,38 @@ function task()
             var pt6 = pt5[0].split('<Arguments>');      // pt5[0] = pt6.join('<Arguments>');
             var arg = pt6[1];                           // pt6[1] = arg;
 
-            arg = argString;
-            pt6[1] = arg;
-            pt5[0] = pt6.join('<Arguments>');
-            xElement = pt5.join('</Arguments>');
+            arg = xmlText(argString);
+            if (pt6.length == 1)
+            {
+                xElement = xElement.replace(/<Arguments\s*\/>/, '').replace('</Command>', function () { return ('</Command><Arguments>' + arg + '</Arguments>'); });
+            }
+            else
+            {
+                pt6[1] = arg;
+                pt5[0] = pt6.join('<Arguments>');
+                xElement = pt5.join('</Arguments>');
+            }
 
             pt2[1] = xElement;
             pt1[0] = pt2.join('<Exec>');
             xml = pt1.join('</Exec>');
 
-            var s = require('fs').createWriteStream(require('os').tmpdir() + name + '.xml', { flags: 'wb' });
-            var b = Buffer.alloc(2);
-            b[0] = 0xFF;
-            b[1] = 0xFE;
-
-            s.write(b);
-            s.write(Buffer.from(xml).toString('utf16'));
-            s.end();
-
-            var child = require('child_process').execFile(process.env['windir'] + '\\system32\\cmd.exe', ['cmd']);
-            child.stdout.str = ''; child.stdout.on('data', function (c) { this.str += c.toString(); });
-            child.stderr.str = ''; child.stderr.on('data', function (c) { this.str += c.toString(); });
-            child.stdin.write('SCHTASKS /DELETE /TN ' + name + ' /F \n');
-            child.stdin.write('SCHTASKS /CREATE /TN ' + name + ' /XML ' + require('os').tmpdir() + name + '.xml\n');
-            child.stdin.write('erase ' + require('os').tmpdir() + name + '.xml\nexit\n');
-            child.waitExit();
+            var fs = require('fs');
+            var xmlPath = require('os').tmpdir().replace(/[\\\/]$/, '') + '\\MeshTask-' + require('EncryptionStream').GenerateRandom(16).toString('hex') + '.xml';
+            try
+            {
+                fs.writeFileSync(xmlPath, utf16le('\uFEFF' + xml));
+                var child = require('child_process').execFile(process.env['windir'] + '\\system32\\schtasks.exe', ['schtasks', '/CREATE', '/F', '/TN', name, '/XML', xmlPath]);
+                child.stdout.str = ''; child.stdout.on('data', function (c) { this.str += c.toString(); });
+                child.stderr.str = ''; child.stderr.on('data', function (c) { this.str += c.toString(); });
+                child.on('exit', function (code) { this.exitCode = code; });
+                child.waitExit();
+                if (child.exitCode !== 0) { throw ('Unable to replace task: ' + name + ': ' + child.stderr.str); }
+            }
+            finally
+            {
+                if (fs.existsSync(xmlPath)) { fs.unlinkSync(xmlPath); }
+            }
 
             //console.log(child.stdout.str.trim());
             //console.log(child.stderr.str.trim());
@@ -110,12 +139,13 @@ function task()
 
         this.advancedEditActionCommand = function advancedEditActionCommand(name, action, argString)
         {
-            var child = require('child_process').execFile(process.env['windir'] + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['powershell.exe']);
+            var script = "$ErrorActionPreference = 'Stop'; $Act1 = New-ScheduledTaskAction -Execute " + powershellLiteral(action) + ' -Argument ' + powershellLiteral(argString) + '; Set-ScheduledTask -TaskName ' + powershellLiteral(name) + ' -Action $Act1';
+            var child = require('child_process').execFile(process.env['windir'] + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', utf16le(script).toString('base64')]);
             child.stdout.str = ''; child.stdout.on('data', function (c) { this.str += c.toString(); });
             child.stderr.str = ''; child.stderr.on('data', function (c) { this.str += c.toString(); });
-            child.stdin.write('$Act1 = New-ScheduledTaskAction -Execute "' + action + '" -Argument "' + argString + '"\n');
-            child.stdin.write('Set-ScheduledTask "' + name + '" -Action $Act1\nexit\n');
+            child.on('exit', function (code) { this.exitCode = code; });
             child.waitExit();
+            if (child.exitCode !== 0) { throw ('Unable to replace task: ' + name + ': ' + child.stderr.str); }
             console.log(child.stdout.str.trim());
         };
         Object.defineProperty(this, "advancedSupport", {
@@ -165,7 +195,7 @@ function task()
                                 parms.push('/TN', options[ftype].split('/').join('\\'));
                                 break;
                             case 'SERVICE':
-                                parms.push('/TR', 'net start ' + options[ftype]);
+                                parms.push('/TR', windowsArgument(process.env['windir'] + '\\system32\\net.exe') + ' start ' + windowsArgument(options[ftype]));
                                 break;
                         }
                     }
