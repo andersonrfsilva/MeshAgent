@@ -2620,78 +2620,87 @@ void MeshServer_OnSendOK(ILibWebClient_StateObject sender, void *user1, void *us
 }
 
 
+// 64-bit file offsets: header fields come from untrusted downloaded files, so never truncate them
+#ifdef WIN32
+#define ILibFile_Seek64(f, off, whence) _fseeki64((f), (__int64)(off), (whence))
+#define ILibFile_Tell64(f) ((long long)_ftelli64(f))
+#else
+#define ILibFile_Seek64(f, off, whence) fseeko((f), (off_t)(off), (whence))
+#define ILibFile_Tell64(f) ((long long)ftello(f))
+#endif
+
+// Reads exactly len bytes at absolute offset off. Returns 0 on success, -1 on any seek/read failure.
+static int GenerateSHA384FileHash_ReadAt(FILE *f, unsigned long long off, void *buf, size_t len)
+{
+	return (ILibFile_Seek64(f, off, SEEK_SET) == 0 && fread(buf, 1, len, f) == len) ? 0 : -1;
+}
+
+// Zeroes the part of [start, start+len) that falls inside buf, which holds file bytes [pos, pos+n)
+static void GenerateSHA384FileHash_Zero(char *buf, unsigned long long pos, size_t n, unsigned long long start, unsigned int len)
+{
+	unsigned long long s = start > pos ? start : pos;
+	unsigned long long e = (start + len) < (pos + n) ? (start + len) : (pos + n);
+	if (s < e) { memset(buf + (size_t)(s - pos), 0, (size_t)(e - s)); }
+}
+
 int GenerateSHA384FileHash(char *filePath, char *fileHash)
 {
 	FILE *tmpFile = NULL;
-	unsigned int endIndex = 0;
-	unsigned int bytesLeft = 0;
-	size_t bytesRead;
-	unsigned int checkSumIndex = 0;
-	unsigned int tableIndex = 0;
+	unsigned long long fileSize = 0;
+	unsigned long long endIndex = 0;
+	unsigned long long pos = 0;
+	unsigned long long checkSumIndex = 0;
+	unsigned long long tableIndex = 0;
+	long long tell;
+	int retVal = 1;
+	SHA512_CTX ctx;
 
 #ifdef WIN32
-	int retVal = 1;
 	_wfopen_s(&tmpFile, ILibUTF8ToWide(filePath, -1), L"rb");
 #else
 	tmpFile = fopen(filePath, "rb");
 #endif
 	if (tmpFile == NULL) { return(1); }
 
+	// File size, as a 64 bit value. All offsets below are checked against it with subtraction so they cannot overflow.
+	if (ILibFile_Seek64(tmpFile, 0, SEEK_END) != 0 || (tell = ILibFile_Tell64(tmpFile)) < 0) { goto done; }
+	fileSize = (unsigned long long)tell;
+
 #ifdef WIN32
 	// We need to check if this is a signed binary
 	// Read the PE Headers, to determine where to look for the Embedded JS
-	char *optHeader = NULL;
-	unsigned int NTHeaderIndex = 0;
-	fseek(tmpFile, 0, SEEK_SET);
-	ignore_result(fread(ILibScratchPad, 1, 2, tmpFile));
-	if (ntohs(((uint16_t*)ILibScratchPad)[0]) == 19802) // 5A4D
+	if (fileSize >= 2 && GenerateSHA384FileHash_ReadAt(tmpFile, 0, ILibScratchPad, 2) == 0 && ILibScratchPad[0] == 'M' && ILibScratchPad[1] == 'Z')
 	{
-		fseek(tmpFile, 60, SEEK_SET);
-		ignore_result(fread((void*)&NTHeaderIndex, 1, 4, tmpFile));
-		fseek(tmpFile, NTHeaderIndex, SEEK_SET);					// NT HEADER
-		checkSumIndex = NTHeaderIndex + 24 + 64;
+		unsigned long long NTHeaderIndex, optIndex, optSize, certOffset, certSize;
+		unsigned int tableOffset;
 
-		ignore_result(fread(ILibScratchPad, 1, 24, tmpFile));		
-		if (((unsigned int*)ILibScratchPad)[0] == 17744)
+		if (fileSize < 64 || GenerateSHA384FileHash_ReadAt(tmpFile, 60, ILibScratchPad, 4) != 0) { goto done; }
+		NTHeaderIndex = ILibUnaligned_Read32(ILibScratchPad);									// NT HEADER
+		if (NTHeaderIndex > fileSize || fileSize - NTHeaderIndex < 24) { goto done; }
+		if (GenerateSHA384FileHash_ReadAt(tmpFile, NTHeaderIndex, ILibScratchPad, 24) != 0) { goto done; }
+		if (ILibScratchPad[0] != 'P' || ILibScratchPad[1] != 'E' || ILibScratchPad[2] != 0 || ILibScratchPad[3] != 0) { goto done; }	// PE Image
+
+		optIndex = NTHeaderIndex + 24;
+		optSize = (unsigned char)ILibScratchPad[20] | ((unsigned int)(unsigned char)ILibScratchPad[21] << 8);
+		if (optSize > fileSize - optIndex || optSize < 2) { goto done; }
+		if (GenerateSHA384FileHash_ReadAt(tmpFile, optIndex, ILibScratchPad, 2) != 0) { goto done; }
+		switch ((unsigned char)ILibScratchPad[0] | ((unsigned int)(unsigned char)ILibScratchPad[1] << 8))
 		{
-			// PE Image
-			optHeader = ILibMemory_AllocateA(((unsigned short*)ILibScratchPad)[10]);
-			ignore_result(fread(optHeader, 1, ILibMemory_AllocateA_Size(optHeader), tmpFile));
-			if (ILibMemory_AllocateA_Size(optHeader) > 4)
-			{
-				switch (((unsigned short*)optHeader)[0])
-				{
-				case 0x10B:
-					if (ILibMemory_AllocateA_Size(optHeader) >= 132)
-					{
-						if (((unsigned int*)(optHeader + 128))[0] != 0)
-						{
-							endIndex = ((unsigned int*)(optHeader + 128))[0];
-						}
-						tableIndex = NTHeaderIndex + 24 + 128;
-						retVal = 0;
-					}
-					break;
-				case 0x20B:
-					if (ILibMemory_AllocateA_Size(optHeader) >= 148)
-					{
-						if (((unsigned int*)(optHeader + 144))[0] != 0)
-						{
-							endIndex = ((unsigned int*)(optHeader + 144))[0];
-						}
-						tableIndex = NTHeaderIndex + 24 + 144;
-						retVal = 0;
-					}
-					break;
-				default:
-					break;
-				}
-			}
+		case 0x10B: tableOffset = 128; break;													// PE32
+		case 0x20B: tableOffset = 144; break;													// PE32+
+		default: goto done;
 		}
-		if (retVal != 0)
+		// The certificate table entry (offset, size) is 8 bytes and must lie inside the optional header
+		if (optSize < (unsigned long long)tableOffset + 8) { goto done; }
+		if (GenerateSHA384FileHash_ReadAt(tmpFile, optIndex + tableOffset, ILibScratchPad, 8) != 0) { goto done; }
+		certOffset = ILibUnaligned_Read32(ILibScratchPad);
+		certSize = ILibUnaligned_Read32(ILibScratchPad + 4);
+		checkSumIndex = optIndex + 64;															// Checksum field is excluded from the hash (4 bytes)
+		tableIndex = optIndex + tableOffset;													// Certificate table entry is excluded from the hash (8 bytes)
+		if (certOffset != 0)
 		{
-			fclose(tmpFile);
-			return(1);
+			if (certOffset > fileSize || certSize > fileSize - certOffset) { goto done; }
+			endIndex = certOffset;
 		}
 	}
 #endif
@@ -2699,53 +2708,46 @@ int GenerateSHA384FileHash(char *filePath, char *fileHash)
 	if (endIndex == 0)
 	{
 		// We just need to check for Embedded MSH file
-		int mshLen = 0;
-		fseek(tmpFile, -16, SEEK_END);
-		ignore_result(fread(ILibScratchPad, 1, 16, tmpFile));
-		if (memcmp(ILibScratchPad, exeMeshPolicyGuid, 16) == 0)
+		endIndex = fileSize;
+		if (fileSize >= 16)
 		{
-			fseek(tmpFile, -20, SEEK_CUR);
-			ignore_result(fread((void*)&mshLen, 1, 4, tmpFile));
-			mshLen = ntohl(mshLen);
-			endIndex = (unsigned int)ftell(tmpFile) - 4 - mshLen;
-		}
-		else
-		{
-			endIndex = (unsigned int)ftell(tmpFile);
+			if (GenerateSHA384FileHash_ReadAt(tmpFile, fileSize - 16, ILibScratchPad, 16) != 0) { goto done; }
+			if (memcmp(ILibScratchPad, exeMeshPolicyGuid, 16) == 0)
+			{
+				uint32_t mshLen;
+				if (fileSize < 20 || GenerateSHA384FileHash_ReadAt(tmpFile, fileSize - 20, ILibScratchPad, 4) != 0) { goto done; }
+				mshLen = ntohl(ILibUnaligned_Read32(ILibScratchPad));
+				if (mshLen > fileSize - 20) { goto done; }
+				endIndex = fileSize - 20 - mshLen;
+			}
 		}
 	}
 
-	SHA512_CTX ctx;
+	// The excluded PE fields must be inside the hashed region
+	if (checkSumIndex != 0 && tableIndex + 8 > endIndex) { goto done; }
+
+	// Stream the hashed region, zeroing the excluded PE fields in each chunk
 	SHA384_Init(&ctx);
-	bytesLeft = endIndex;
-	fseek(tmpFile, 0, SEEK_SET);
-	if (checkSumIndex != 0)
+	if (ILibFile_Seek64(tmpFile, 0, SEEK_SET) != 0) { goto done; }
+	while (pos < endIndex)
 	{
-		bytesRead = fread(ILibScratchPad, 1, checkSumIndex + 4, tmpFile);
-		ILibUnaligned_Write32(ILibScratchPad + checkSumIndex, 0);
-		SHA384_Update(&ctx, ILibScratchPad, bytesRead);
-		if (endIndex > 0) { bytesLeft -= (unsigned int)bytesRead; }
-
-		bytesRead = fread(ILibScratchPad, 1, tableIndex + 8 - (checkSumIndex + 4), tmpFile);
-		ILibUnaligned_Write32(ILibScratchPad + bytesRead - 8, 0);
-		ILibUnaligned_Write32(ILibScratchPad + bytesRead - 4, 0);
-		SHA384_Update(&ctx, ILibScratchPad, bytesRead);
-		if (endIndex > 0) { bytesLeft -= (unsigned int)bytesRead; }
-	}
-
-	while ((bytesRead = fread(ILibScratchPad, 1, endIndex == 0 ? sizeof(ILibScratchPad) : (bytesLeft > sizeof(ILibScratchPad) ? sizeof(ILibScratchPad) : bytesLeft), tmpFile)) > 0)
-	{
-		SHA384_Update(&ctx, ILibScratchPad, bytesRead);
-		if (endIndex > 0) 
-		{ 
-			bytesLeft -= (unsigned int)bytesRead; 
-			if (bytesLeft == 0) { break; }
+		size_t n = sizeof(ILibScratchPad);
+		if (endIndex - pos < n) { n = (size_t)(endIndex - pos); }
+		if (fread(ILibScratchPad, 1, n, tmpFile) != n) { goto done; }
+		if (checkSumIndex != 0)
+		{
+			GenerateSHA384FileHash_Zero(ILibScratchPad, pos, n, checkSumIndex, 4);
+			GenerateSHA384FileHash_Zero(ILibScratchPad, pos, n, tableIndex, 8);
 		}
+		SHA384_Update(&ctx, ILibScratchPad, n);
+		pos += n;
 	}
 	SHA384_Final((unsigned char*)fileHash, &ctx);
-	fclose(tmpFile);
+	retVal = 0;
 
-	return(0);
+done:
+	fclose(tmpFile);
+	return(retVal);
 }
 
 // Called when the connection of the mesh server is fully authenticated
@@ -6339,23 +6341,132 @@ void MeshAgent_AgentMode_Dispatched(void *chain, void *user)
 
 
 #ifdef _POSIX
-int MeshAgent_System(char *cmd)
+// Self-update helpers. They avoid ILibScratchPad/ILibScratchPad2 so callers' path buffers stay valid.
+static void MeshAgent_UpdateDiag(const char *level, const char *stage, int err)
 {
-	//int status = -1;
-	pid_t pid = fork();
+	fprintf(stderr, "SelfUpdate -> %s [%s]: %s (errno=%d)\n", level, stage, err != 0 ? strerror(err) : "n/a", err);
+}
 
-	if(pid == 0)
+// Copies in to out, retrying EINTR and short writes. Returns 0 on success, -1 with errno set on failure.
+static int MeshAgent_CopyFd(int in, int out)
+{
+	char buf[8192];
+	for (;;)
 	{
-		// Child
-		execv("/bin/sh", (char**)(char*[]) { "sh", "-c", cmd, (char*)0 });
-		_exit(1);
+		ssize_t r = read(in, buf, sizeof(buf));
+		ssize_t off = 0;
+		if (r < 0) { if (errno == EINTR) { continue; } return -1; }
+		if (r == 0) { return 0; }
+		while (off < r)
+		{
+			ssize_t w = write(out, buf + off, (size_t)(r - off));
+			if (w < 0) { if (errno == EINTR) { continue; } return -1; }
+			if (w == 0) { errno = EIO; return -1; }
+			off += w;
+		}
 	}
-	else if (pid > 0)
+}
+
+// Replaces dest with source without ever unlinking or truncating dest.
+// Returns 0 once dest holds the new file (a leftover-file cleanup problem is only a warning),
+// or -1 if the replacement did not happen; in that case dest is untouched.
+static int MeshAgent_ReplaceExecutable(const char *source, const char *dest)
+{
+	struct stat st;
+	mode_t mode;
+	char *tmp;
+	size_t tmpLen;
+	int in = -1, out = -1, err = 0;
+	const char *stage = NULL;
+
+	if (stat(dest, &st) != 0) { MeshAgent_UpdateDiag("FAILED", "stat-installed", errno); return -1; }
+	mode = st.st_mode & 07777;															// Mode of the current executable
+	if (chmod(source, mode) != 0) { MeshAgent_UpdateDiag("FAILED", "chmod-update", errno); return -1; }
+
+	if (rename(source, dest) == 0) { return 0; }										// Atomic when both are on the same filesystem
+	if (errno != EXDEV) { MeshAgent_UpdateDiag("FAILED", "rename", errno); return -1; }
+
+	// Different filesystems: copy into a temporary sibling of dest, then rename that over dest.
+	tmpLen = strlen(dest) + 8;
+	if ((tmp = (char*)malloc(tmpLen)) == NULL) { MeshAgent_UpdateDiag("FAILED", "alloc", ENOMEM); return -1; }
+	snprintf(tmp, tmpLen, "%s.XXXXXX", dest);
+
+	if ((out = mkstemp(tmp)) < 0) { stage = "mkstemp"; err = errno; }
+	else if ((in = open(source, O_RDONLY)) < 0) { stage = "open-update"; err = errno; }
+	else if (MeshAgent_CopyFd(in, out) != 0) { stage = "copy"; err = errno; }
+	else if (fchmod(out, mode) != 0) { stage = "fchmod"; err = errno; }
+	else if (fsync(out) != 0) { stage = "fsync"; err = errno; }
+
+	if (in >= 0) { close(in); }
+	if (out >= 0 && close(out) != 0 && stage == NULL) { stage = "close"; err = errno; }
+	if (stage == NULL && rename(tmp, dest) != 0) { stage = "rename-temp"; err = errno; }
+
+	if (stage != NULL)
 	{
-		// Parent
-		//waitpid(pid, &status, 0);
+		MeshAgent_UpdateDiag("FAILED", stage, err);
+		if (out >= 0) { unlink(tmp); }													// Only the temporary file is removed
+		free(tmp);
+		return -1;
 	}
-	return(0);
+	free(tmp);
+	// dest is replaced now; a failure here leaves a stale update file, not a failed update
+	if (unlink(source) != 0) { MeshAgent_UpdateDiag("WARNING", "cleanup-update-file", errno); }
+	return 0;
+}
+
+// Runs argv[0] (searched in PATH) with argv, no shell. Waits for completion.
+// Returns 0 on exit status 0, -1 otherwise (reason written to stderr).
+// A service manager may stop this agent while the restart command runs; that is reported as a signal, not as an exit status.
+static int MeshAgent_RunArgv(char *const argv[])
+{
+	int status = 0, execErr = 0, p[2];
+	ssize_t n;
+	pid_t pid;
+
+	if (pipe(p) != 0) { MeshAgent_UpdateDiag("FAILED", "restart-pipe", errno); return -1; }
+	if (fcntl(p[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(p[1], F_SETFD, FD_CLOEXEC) != 0)
+	{
+		MeshAgent_UpdateDiag("FAILED", "restart-cloexec", errno);
+		close(p[0]); close(p[1]);
+		return -1;
+	}
+	if ((pid = fork()) < 0)
+	{
+		MeshAgent_UpdateDiag("FAILED", "restart-fork", errno);
+		close(p[0]); close(p[1]);
+		return -1;
+	}
+	if (pid == 0)
+	{
+		// Child: the pipe closes on a successful exec; on failure it carries errno
+		int e;
+		execvp(argv[0], argv);
+		e = errno;
+		ignore_result(write(p[1], &e, sizeof(e)));
+		_exit(127);
+	}
+
+	close(p[1]);
+	do { n = read(p[0], &execErr, sizeof(execErr)); } while (n < 0 && errno == EINTR);
+	close(p[0]);
+	while (waitpid(pid, &status, 0) < 0)
+	{
+		if (errno != EINTR) { MeshAgent_UpdateDiag("FAILED", "restart-wait", errno); return -1; }
+	}
+	if (n == (ssize_t)sizeof(execErr)) { MeshAgent_UpdateDiag("FAILED", "restart-exec", execErr); return -1; }
+	if (WIFEXITED(status))
+	{
+		if (WEXITSTATUS(status) == 0) { return 0; }
+		fprintf(stderr, "SelfUpdate -> FAILED [restart-exit]: %s exited with status %d\n", argv[0], WEXITSTATUS(status));
+		return -1;
+	}
+	if (WIFSIGNALED(status))
+	{
+		fprintf(stderr, "SelfUpdate -> NOTICE [restart-signal]: %s terminated by signal %d (the service manager may have stopped this agent)\n", argv[0], WTERMSIG(status));
+		return -1;
+	}
+	MeshAgent_UpdateDiag("FAILED", "restart-status", 0);
+	return -1;
 }
 
 #endif
@@ -6576,75 +6687,107 @@ int MeshAgent_Start(MeshAgentHostContainer *agentHost, int paramLen, char **para
 		// Check if we need to perform self-update (performSelfUpdate should indicate startup type on Liunx: 1 = systemd, 2 = upstart, 3 = sysv-init)
 		if (agentHost->performSelfUpdate != 0)
 		{
-			// Get the update executable path
+			// Get the update executable path. MeshAgent_MakeAbsolutePath returns ILibScratchPad2, so keep an owned copy.
 			char* updateFilePath = MeshAgent_MakeAbsolutePath(agentHost->exePath, ".update"); // uses ILibScratchPad2
+			char* updateOwned = updateFilePath != NULL ? strdup(updateFilePath) : NULL;
 			if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Updating..."); }
-			if (agentHost->JSRunningAsService != 0)
+			if (updateOwned == NULL)
+			{
+				MeshAgent_UpdateDiag("FAILED", "update-path", ENOMEM);
+			}
+			else if (agentHost->JSRunningAsService != 0)
 			{
 				// We were started as a service
+				int replaced;
 				if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Service Check... [YES]"); }
 
-				struct stat results;
-				stat(agentHost->exePath, &results); // This the mode of the current executable
-				chmod(updateFilePath, results.st_mode); // Set the new executable to the same mode as the current one.
-
-				sprintf_s(ILibScratchPad, sizeof(ILibScratchPad), "mv \"%s\" \"%s\"", updateFilePath, agentHost->exePath); // Move the update over our own executable
-				if (system(ILibScratchPad)) {}
-				switch (agentHost->platformType)
+				replaced = MeshAgent_ReplaceExecutable(updateOwned, agentHost->exePath); // Move the update over our own executable, keeping the mode
+				free(updateOwned);
+				if (replaced != 0)
 				{
-				case MeshAgent_Posix_PlatformTypes_BSD:
-					if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Complete... [restarting service]"); }
-					sprintf_s(ILibScratchPad, sizeof(ILibScratchPad), "service %s onerestart", agentHost->meshServiceName);	// Restart the service
-					ignore_result(system(ILibScratchPad));
-					break;
-				case MeshAgent_Posix_PlatformTypes_LAUNCHD:
-					if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Complete... [kickstarting service]"); }
-					sprintf_s(ILibScratchPad, sizeof(ILibScratchPad), "launchctl kickstart -k system/%s", agentHost->meshServiceName);	// Restart the service
-					ignore_result(system(ILibScratchPad));
-					break;
-				case MeshAgent_Posix_PlatformTypes_SYSTEMD:
-					if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Complete... [SYSTEMD should auto-restart]"); }
-					exit(1);
-					break;
-				case MeshAgent_Posix_PlatformTypes_PROCD:
-					if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Complete... [PROCD should auto-restart]"); }
-					exit(1);
-					break;
-				case MeshAgent_Posix_PlatformTypes_INITD:
-					if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Complete... Calling Service restart (INITD)"); }
-					sprintf_s(ILibScratchPad, sizeof(ILibScratchPad), "service %s restart", agentHost->meshServiceName);	// Restart the service
-					ignore_result(MeshAgent_System(ILibScratchPad));
-					break;
-				case MeshAgent_Posix_PlatformTypes_INIT_UPSTART:
-					if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Complete... Calling initctl restart (UPSTART)"); }
-					sprintf_s(ILibScratchPad, sizeof(ILibScratchPad), "initctl restart %s", agentHost->meshServiceName);	// Restart the service
-					ignore_result(MeshAgent_System(ILibScratchPad));
-					break;
-				default:
-					break;
+					if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Replacement FAILED... not restarting"); }
+				}
+				else
+				{
+					char *svc = agentHost->meshServiceName;
+					switch (agentHost->platformType)
+					{
+					case MeshAgent_Posix_PlatformTypes_SYSTEMD:
+						if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Complete... [SYSTEMD should auto-restart]"); }
+						exit(1);
+						break;
+					case MeshAgent_Posix_PlatformTypes_PROCD:
+						if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Complete... [PROCD should auto-restart]"); }
+						exit(1);
+						break;
+					case MeshAgent_Posix_PlatformTypes_BSD:
+					case MeshAgent_Posix_PlatformTypes_LAUNCHD:
+					case MeshAgent_Posix_PlatformTypes_INITD:
+					case MeshAgent_Posix_PlatformTypes_INIT_UPSTART:
+						if (svc == NULL)
+						{
+							MeshAgent_UpdateDiag("FAILED", "restart-no-service-name", 0);
+						}
+						else if (agentHost->platformType == MeshAgent_Posix_PlatformTypes_BSD)
+						{
+							char *av[] = { "service", svc, "onerestart", NULL };	// Restart the service
+							if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Complete... [restarting service]"); }
+							MeshAgent_RunArgv(av);
+						}
+						else if (agentHost->platformType == MeshAgent_Posix_PlatformTypes_LAUNCHD)
+						{
+							size_t tlen = strlen(svc) + 8;
+							char *target = (char*)malloc(tlen);
+							if (target == NULL) { MeshAgent_UpdateDiag("FAILED", "alloc", ENOMEM); }
+							else
+							{
+								char *av[] = { "launchctl", "kickstart", "-k", target, NULL };
+								snprintf(target, tlen, "system/%s", svc);				// Single argument, never shell text
+								if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Complete... [kickstarting service]"); }
+								MeshAgent_RunArgv(av);
+								free(target);
+							}
+						}
+						else if (agentHost->platformType == MeshAgent_Posix_PlatformTypes_INITD)
+						{
+							char *av[] = { "service", svc, "restart", NULL };
+							if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Complete... Calling Service restart (INITD)"); }
+							MeshAgent_RunArgv(av);
+						}
+						else
+						{
+							char *av[] = { "initctl", "restart", svc, NULL };
+							if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Complete... Calling initctl restart (UPSTART)"); }
+							MeshAgent_RunArgv(av);
+						}
+						break;
+					default:
+						break;
+					}
 				}
 			}
 			else
 			{
-				if (agentHost->logUpdate != 0)
-				{
-					ILIBLOGMESSSAGE("SelfUpdate -> Service Check... [NO]");
-					ILIBLOGMESSSAGE("SelfUpdate -> Manual Mode (COMPLETE)");
-				}
+				int replaced;
+				if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Service Check... [NO]"); }
 				ignore_result(write(STDOUT_FILENO, "SelfUpdate -> Updating Agent...\n", 32));
 
 				// Generic update process, call our own update with arguments.
-				struct stat results;
-				stat(agentHost->exePath, &results); // This the mode of the current executable
-				chmod(updateFilePath, results.st_mode); // Set the new executable to the same mode as the current one.
+				replaced = MeshAgent_ReplaceExecutable(updateOwned, agentHost->exePath);
+				free(updateOwned);
+				if (replaced != 0)
+				{
+					if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Replacement FAILED... not restarting"); }
+				}
+				else
+				{
+					if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Manual Mode (COMPLETE)"); }
+					ignore_result(write(STDOUT_FILENO, "SelfUpdate -> Restarting Agent...\n", 34));
 
-				remove(agentHost->exePath);
-				sprintf_s(ILibScratchPad, sizeof(ILibScratchPad), "cp \"%s\" \"%s\"", updateFilePath, agentHost->exePath);
-				if (system(ILibScratchPad)) {}
-				ignore_result(write(STDOUT_FILENO, "SelfUpdate -> Restarting Agent...\n", 34));
-
-				execv(agentHost->exePath, agentHost->execparams);
-				_exit(1);
+					execv(agentHost->exePath, agentHost->execparams);
+					MeshAgent_UpdateDiag("FAILED", "restart-exec", errno);
+					_exit(1);
+				}
 			}
 		}
 #endif
@@ -6734,28 +6877,32 @@ void MeshAgent_PerformSelfUpdate(char* selfpath, char* exepath, int argc, char *
 // Perform self-update (Linux version)
 void MeshAgent_PerformSelfUpdate(char* selfpath, char* exepath, int argc, char **argv)
 {
-	int i, ptr = 0;
+	int i;
+	char **newArgv;
+	pid_t pid;
 
 	// First, we wait a little to give time for the calling process to exit
 	sleep(5);
 
-	// Attempt to copy our own exe over 
-	remove(exepath);
-	sprintf_s(ILibScratchPad2, 6000, "cp \"%s\" \"%s\"", selfpath, exepath);
-	while (system(ILibScratchPad2) != 0)
+	// Replace the installed executable atomically; one attempt, failure leaves exepath untouched
+	if (MeshAgent_ReplaceExecutable(selfpath, exepath) != 0) { return; }
+
+	// Built the argument list: exepath followed by argv[2..], no shell
+	newArgv = (char**)malloc(sizeof(char*) * (size_t)((argc > 2 ? argc - 2 : 0) + 2));
+	if (newArgv == NULL) { MeshAgent_UpdateDiag("FAILED", "alloc", ENOMEM); return; }
+	newArgv[0] = exepath;
+	for (i = 2; i < argc; i++) { newArgv[i - 1] = argv[i]; }
+	newArgv[argc > 2 ? argc - 1 : 1] = NULL;
+
+	// Now run the updated process, detached from the caller
+	if ((pid = fork()) < 0) { MeshAgent_UpdateDiag("FAILED", "restart-fork", errno); }
+	else if (pid == 0)
 	{
-		sleep(5);
-		remove(exepath);
+		setsid();
+		execv(exepath, newArgv);
+		_exit(127);
 	}
-
-	// Built the argument list
-	ILibScratchPad[0] = 0;
-	for (i = 2; i < argc && ptr >= 0; i++) ptr += sprintf_s(ILibScratchPad + ptr, 4096 - ptr, " %s", argv[i]);
-	sprintf_s(ILibScratchPad2, 60000, "%s%s &", exepath, ILibScratchPad);
-
-	// Now run the updated process
-	i = system(ILibScratchPad2);
-	UNREFERENCED_PARAMETER(i);
+	free(newArgv);
 }
 #endif
 
