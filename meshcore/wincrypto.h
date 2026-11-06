@@ -19,6 +19,7 @@ limitations under the License.
 #include <windows.h>
 
 typedef void* wincrypto_object;
+LONG wincrypto_openregistry(HKEY root, LPCWSTR path, HKEY *key);
 void __fastcall wincrypto_setregistry(LPWSTR name, LPWSTR value);
 void __fastcall wincrypto_setregistryA(char* name, char* value);
 int  __fastcall wincrypto_getregistry(LPCWSTR name, char** value);

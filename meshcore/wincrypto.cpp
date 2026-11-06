@@ -23,6 +23,8 @@ limitations under the License.
 #include <stdio.h>
 #include <wchar.h>
 #include <wincrypt.h>
+#include <sddl.h>
+#include <limits.h>
 
 extern "C"
 {
@@ -57,18 +59,46 @@ const char* wincrypto_ClientOids[4] = { wincrypto_TlsClientOid, wincrypto_AmtCon
 #define RSA3072BIT_KEY 0x0C000000
 #endif
 
+LONG wincrypto_openregistry(HKEY root, LPCWSTR path, HKEY *key)
+{
+	PSECURITY_DESCRIPTOR descriptor = NULL;
+	SECURITY_ATTRIBUTES attributes = { sizeof(SECURITY_ATTRIBUTES), NULL, FALSE };
+	LONG status;
+	*key = NULL;
+	if (root != HKEY_LOCAL_MACHINE)
+	{
+		return RegCreateKeyExW(root, path, 0, NULL, 0, KEY_SET_VALUE, NULL, key, NULL);
+	}
+	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;KA;;;SY)(A;;KA;;;BA)", SDDL_REVISION_1, &descriptor, NULL))
+	{
+		status = GetLastError();
+		printf("Cannot construct machine configuration ACL; check Windows security policy\r\n");
+		return status;
+	}
+	attributes.lpSecurityDescriptor = descriptor;
+	status = RegCreateKeyExW(root, path, 0, NULL, 0, KEY_SET_VALUE | WRITE_DAC, &attributes, key, NULL);
+	if (status == ERROR_SUCCESS)
+	{
+		status = RegSetKeySecurity(*key, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor);
+		if (status != ERROR_SUCCESS) { RegCloseKey(*key); *key = NULL; }
+	}
+	LocalFree(descriptor);
+	if (status != ERROR_SUCCESS) { printf("Cannot protect machine configuration key; check administrator permissions\r\n"); }
+	return status;
+}
+
 void __fastcall wincrypto_setregistry(LPWSTR name, LPWSTR value)
 {
 	HKEY hKey;
 #ifdef _WINSERVICE
 	// If running as a Windows Service, save the key in LOCAL_MACHINE
-	if(RegCreateKeyW(HKEY_LOCAL_MACHINE, L"Software\\Open Source\\MeshAgent2", &hKey) == ERROR_SUCCESS)
+	if(wincrypto_openregistry(HKEY_LOCAL_MACHINE, L"Software\\Open Source\\MeshAgent2", &hKey) == ERROR_SUCCESS)
 #else
 	// If running in Console mode, save the key in CURRENT_USER
-	if(RegCreateKeyW(HKEY_CURRENT_USER, L"Software\\Open Source\\MeshAgent2", &hKey) == ERROR_SUCCESS)
+	if(wincrypto_openregistry(HKEY_CURRENT_USER, L"Software\\Open Source\\MeshAgent2", &hKey) == ERROR_SUCCESS)
 #endif
 	{
-		RegSetValueExW(hKey, name, 0, REG_SZ, (BYTE*)value, (DWORD)(wcslen(value) * 2));
+		RegSetValueExW(hKey, name, 0, REG_SZ, (BYTE*)value, (DWORD)((wcslen(value) + 1) * sizeof(WCHAR)));
 		RegCloseKey(hKey);
 	}
 }
@@ -78,13 +108,13 @@ void __fastcall wincrypto_setregistryA(char* name, char* value)
 	HKEY hKey;
 #ifdef _WINSERVICE
 	// If running as a Windows Service, save the key in LOCAL_MACHINE
-	if(RegCreateKeyW(HKEY_LOCAL_MACHINE, L"Software\\Open Source\\MeshAgent2", &hKey) == ERROR_SUCCESS)
+	if(wincrypto_openregistry(HKEY_LOCAL_MACHINE, L"Software\\Open Source\\MeshAgent2", &hKey) == ERROR_SUCCESS)
 #else
 	// If running in Console mode, save the key in CURRENT_USER
-	if(RegCreateKeyW(HKEY_CURRENT_USER, L"Software\\Open Source\\MeshAgent2", &hKey) == ERROR_SUCCESS)
+	if(wincrypto_openregistry(HKEY_CURRENT_USER, L"Software\\Open Source\\MeshAgent2", &hKey) == ERROR_SUCCESS)
 #endif
 	{
-		RegSetValueExA(hKey, name, 0, REG_SZ, (BYTE*)value, (DWORD)strlen(value));
+		RegSetValueExA(hKey, name, 0, REG_SZ, (BYTE*)value, (DWORD)strlen(value) + 1);
 		RegCloseKey(hKey);
 	}
 }
@@ -93,6 +123,7 @@ int __fastcall wincrypto_getregistry(LPCWSTR name, char** value)
 {
 	HKEY hKey;
 	DWORD len = 0;
+	DWORD type = 0, capacity;
 #ifdef _WINSERVICE
 	// If running as a Windows Service, open the key in LOCAL_MACHINE
 	if(RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Open Source\\MeshAgent2", 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS ) { *value = NULL; return 0;}
@@ -100,9 +131,19 @@ int __fastcall wincrypto_getregistry(LPCWSTR name, char** value)
 	// If running in Console mode, save the key in CURRENT_USER
 	if(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Open Source\\MeshAgent2", 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS ) { *value = NULL; return 0;}
 #endif
-	if (RegQueryValueExW(hKey, name, NULL, NULL, NULL, &len ) != ERROR_SUCCESS || len == 0) { *value = NULL; RegCloseKey(hKey); return 0;}
-	if ((*value = (char*)malloc(len)) == NULL) ILIBCRITICALEXIT(254);
-	if (RegQueryValueExW(hKey, name, NULL, NULL, (LPBYTE)(*value), &len ) != ERROR_SUCCESS || len == 0) { free(*value); *value = NULL; RegCloseKey(hKey); return 0;}
+	if (RegQueryValueExW(hKey, name, NULL, &type, NULL, &len) != ERROR_SUCCESS ||
+		type != REG_SZ || len > INT_MAX - sizeof(WCHAR) || len % sizeof(WCHAR) != 0)
+	{
+		*value = NULL; RegCloseKey(hKey); return 0;
+	}
+	capacity = len;
+	if ((*value = (char*)malloc((size_t)len + sizeof(WCHAR))) == NULL) ILIBCRITICALEXIT(254);
+	if (RegQueryValueExW(hKey, name, NULL, &type, (LPBYTE)(*value), &len) != ERROR_SUCCESS ||
+		type != REG_SZ || len > capacity || len % sizeof(WCHAR) != 0)
+	{
+		free(*value); *value = NULL; RegCloseKey(hKey); return 0;
+	}
+	memset(*value + len, 0, sizeof(WCHAR));
 	RegCloseKey(hKey);
 	return len;
 }
@@ -111,6 +152,7 @@ int __fastcall wincrypto_getregistryA(char* name, char** value)
 {
 	HKEY hKey;
 	DWORD len = 0;
+	DWORD type = 0, capacity;
 #ifdef _WINSERVICE
 	// If running as a Windows Service, open the key in LOCAL_MACHINE
 	if(RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Open Source\\MeshAgent2", 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS ) { *value = NULL; return 0;}
@@ -118,9 +160,17 @@ int __fastcall wincrypto_getregistryA(char* name, char** value)
 	// If running in Console mode, save the key in CURRENT_USER
 	if(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Open Source\\MeshAgent2", 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS ) { *value = NULL; return 0;}
 #endif
-	if (RegQueryValueExA(hKey, name, NULL, NULL, NULL, &len ) != ERROR_SUCCESS || len == 0) { *value = NULL; RegCloseKey(hKey); return 0;}
-	if ((*value = (char*)malloc(len)) == NULL) ILIBCRITICALEXIT(254);
-	if (RegQueryValueExA(hKey, name, NULL, NULL, (LPBYTE)(*value), &len ) != ERROR_SUCCESS || len == 0) { free(*value); *value = NULL; RegCloseKey(hKey); return 0;}
+	if (RegQueryValueExA(hKey, name, NULL, &type, NULL, &len) != ERROR_SUCCESS || type != REG_SZ || len > INT_MAX - 1)
+	{
+		*value = NULL; RegCloseKey(hKey); return 0;
+	}
+	capacity = len;
+	if ((*value = (char*)malloc((size_t)len + 1)) == NULL) ILIBCRITICALEXIT(254);
+	if (RegQueryValueExA(hKey, name, NULL, &type, (LPBYTE)(*value), &len) != ERROR_SUCCESS || type != REG_SZ || len > capacity)
+	{
+		free(*value); *value = NULL; RegCloseKey(hKey); return 0;
+	}
+	(*value)[len] = 0;
 	RegCloseKey(hKey);
 	return len;
 }

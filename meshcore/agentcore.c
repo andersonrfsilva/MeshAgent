@@ -4737,10 +4737,22 @@ int ValidateMeshServer(ILibWebClient_RequestToken sender, int preverify_ok, STAC
 #endif
 
 #define checkForEmbeddedMSH(agent) checkForEmbeddedMSH_ex(agent, NULL)
+#ifdef WIN32
+static void MeshAgent_DeleteRegistryValue(HKEY key, const char *name)
+{
+	LONG status = RegDeleteValueA(key, name);
+	if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND)
+	{
+		printf("Cannot remove stale configuration value; check registry permissions\r\n");
+	}
+}
+#endif
+
 void checkForEmbeddedMSH_ex(MeshAgentHostContainer *agent, char **eMSH)
 {
 	FILE *tmpFile = NULL;
-	int mshLen;
+	unsigned int mshLen;
+	long long fileSize;
 	char *data = NULL;
 
 	if (eMSH != NULL) { *eMSH = NULL; }
@@ -4752,19 +4764,25 @@ void checkForEmbeddedMSH_ex(MeshAgentHostContainer *agent, char **eMSH)
 #endif
 	if (tmpFile == NULL) { return; }
 
-	fseek(tmpFile, -16, SEEK_END);
-	ignore_result(fread(ILibScratchPad, 1, 16, tmpFile));
+	if (ILibFile_Seek64(tmpFile, 0, SEEK_END) != 0 ||
+		(fileSize = ILibFile_Tell64(tmpFile)) < 20 ||
+		ILibFile_Seek64(tmpFile, fileSize - 16, SEEK_SET) != 0 ||
+		fread(ILibScratchPad, 1, 16, tmpFile) != 16) { fclose(tmpFile); return; }
 	if (memcmp(ILibScratchPad, exeMeshPolicyGuid, 16) == 0)
 	{
 		// Found Embedded MSH File
-		fseek(tmpFile, -20, SEEK_CUR);
-		if (fread((void*)&mshLen, 1, 4, tmpFile) == 4)
+		if (ILibFile_Seek64(tmpFile, fileSize - 20, SEEK_SET) == 0 &&
+			fread((void*)&mshLen, 1, 4, tmpFile) == 4)
 		{
 			mshLen = ntohl(mshLen);
-			fseek(tmpFile, -4 - mshLen, SEEK_CUR);
-			
+			if (mshLen == 0 || mshLen > INT_MAX ||
+				(unsigned long long)mshLen > (unsigned long long)fileSize - 20 ||
+				ILibFile_Seek64(tmpFile, (unsigned long long)fileSize - 20 - mshLen, SEEK_SET) != 0)
+			{
+				fclose(tmpFile);
+				return;
+			}
 			data = (char*)ILibMemory_SmartAllocate(mshLen);
-			if (eMSH != NULL) { *eMSH = data; }
 			if (fread(data, 1, mshLen, tmpFile) == mshLen)
 			{
 				if (eMSH == NULL)
@@ -4783,6 +4801,8 @@ void checkForEmbeddedMSH_ex(MeshAgentHostContainer *agent, char **eMSH)
 					ILibMemory_Free(data);
 				}
 			}
+			else { ILibMemory_Free(data); data = NULL; }
+			if (eMSH != NULL) { *eMSH = data; }
 		}
 	}
 	fclose(tmpFile);
@@ -5641,10 +5661,10 @@ int MeshAgent_AgentMode(MeshAgentHostContainer *agentHost, int paramLen, char **
 
 #if defined(_WINSERVICE)
 		// If running as a Windows Service, save the key in LOCAL_MACHINE
-		if (RegCreateKeyW(agentHost->runningAsConsole == 0 ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, wstr, &hKey) == ERROR_SUCCESS)
+		if (wincrypto_openregistry(agentHost->runningAsConsole == 0 ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, wstr, &hKey) == ERROR_SUCCESS)
 #else
 		// If running in Console mode, save the key in CURRENT_USER
-		if (RegCreateKeyW(HKEY_CURRENT_USER, wstr, &hKey) == ERROR_SUCCESS)
+		if (wincrypto_openregistry(HKEY_CURRENT_USER, wstr, &hKey) == ERROR_SUCCESS)
 #endif
 		{
 			int i, len;
@@ -5657,45 +5677,45 @@ int MeshAgent_AgentMode(MeshAgentHostContainer *agentHost, int paramLen, char **
 				if ((len > 0) && (tmp != NULL))
 				{
 					for (i = 0; i < len; i++) { if (tmp[i] == '+') { tmp[i] = '@'; } else if (tmp[i] == '/') { tmp[i] = '$'; } } // Replace + --> @ and / --> $
-					RegSetValueExA(hKey, "NodeId", 0, REG_SZ, tmp, len);
+					RegSetValueExA(hKey, "NodeId", 0, REG_SZ, tmp, len + 1);
 					free(tmp);
 					tmp = NULL;
 				}
-				else { RegDeleteKeyA(hKey, "NodeId"); }
+				else { MeshAgent_DeleteRegistryValue(hKey, "NodeId"); }
 
 
 				// Save the AgentHash
 				util_tohex(agentHost->agentHash, UTIL_SHA384_HASHSIZE, ILibScratchPad);
-				RegSetValueExA(hKey, "AgentHash", 0, REG_SZ, ILibScratchPad, (int)strlen(ILibScratchPad));
+				RegSetValueExA(hKey, "AgentHash", 0, REG_SZ, ILibScratchPad, (int)strlen(ILibScratchPad) + 1);
 
 				// Save the MeshId
-				if (ILibSimpleDataStore_Get(agentHost->masterDb, "MeshID", NULL, 0) == 0) { RegDeleteKeyA(hKey, "MeshId"); }
+				if (ILibSimpleDataStore_Get(agentHost->masterDb, "MeshID", NULL, 0) == 0) { MeshAgent_DeleteRegistryValue(hKey, "MeshId"); }
 				else {
 					len = ILibSimpleDataStore_Get(agentHost->masterDb, "MeshID", ILibScratchPad2, (int)sizeof(ILibScratchPad2));
 					if (len > 0) {
 						len = ILibBase64Encode(ILibScratchPad2, len, &tmp);
 						if ((len > 0) && (tmp != NULL)) {
 							for (i = 0; i < len; i++) { if (tmp[i] == '+') { tmp[i] = '@'; } else if (tmp[i] == '/') { tmp[i] = '$'; } } // Replace + --> @ and / --> $
-							RegSetValueExA(hKey, "MeshId", 0, REG_SZ, tmp, len);
+							RegSetValueExA(hKey, "MeshId", 0, REG_SZ, tmp, len + 1);
 							free(tmp);
 							tmp = NULL;
 						}
-						else { RegDeleteKeyA(hKey, "MeshId"); }
+						else { MeshAgent_DeleteRegistryValue(hKey, "MeshId"); }
 					}
-					else { RegDeleteKeyA(hKey, "MeshId"); }
+					else { MeshAgent_DeleteRegistryValue(hKey, "MeshId"); }
 				}
 
 				// Save a bunch of values in the registry
 				RegSetValueExA(hKey, "CommitDate", 0, REG_SZ, SOURCE_COMMIT_DATE, sizeof(SOURCE_COMMIT_DATE)); // Save the Agent Commit Date
 
-				if ((pLen = ILibSimpleDataStore_Get(agentHost->masterDb, "MeshServer", ILibScratchPad2, (int)sizeof(ILibScratchPad2))) == 0) { RegDeleteKeyA(hKey, "MeshServerUrl"); }
-				else { RegSetValueExA(hKey, "MeshServerUrl", 0, REG_SZ, (BYTE*)ILibScratchPad2, (int)strlen(ILibScratchPad2)); } // Save the mesh server URL
-				if ((pLen = ILibSimpleDataStore_Get(agentHost->masterDb, "ServerID", ILibScratchPad2, (int)sizeof(ILibScratchPad2))) == 0) { RegDeleteKeyA(hKey, "MeshServerId"); }
-				else { RegSetValueExA(hKey, "MeshServerId", 0, REG_SZ, (BYTE*)ILibScratchPad2, (int)strlen(ILibScratchPad2)); } // Save the mesh server id
-				if ((pLen = ILibSimpleDataStore_Get(agentHost->masterDb, "WebProxy", ILibScratchPad2, (int)sizeof(ILibScratchPad2))) == 0) { RegDeleteKeyA(hKey, "Proxy"); }
-				else { RegSetValueExA(hKey, "Proxy", 0, REG_SZ, (BYTE*)ILibScratchPad2, (int)strlen(ILibScratchPad2)); } // Save the proxy
-				if ((pLen = ILibSimpleDataStore_Get(agentHost->masterDb, "Tag", ILibScratchPad2, (int)sizeof(ILibScratchPad2))) == 0) { RegDeleteKeyA(hKey, "Tag"); }
-				else { RegSetValueExA(hKey, "Tag", 0, REG_SZ, (BYTE*)ILibScratchPad2, (int)strlen(ILibScratchPad2)); } // Save the tag	
+				if ((pLen = ILibSimpleDataStore_Get(agentHost->masterDb, "MeshServer", ILibScratchPad2, (int)sizeof(ILibScratchPad2))) == 0) { MeshAgent_DeleteRegistryValue(hKey, "MeshServerUrl"); }
+				else { RegSetValueExA(hKey, "MeshServerUrl", 0, REG_SZ, (BYTE*)ILibScratchPad2, (int)strlen(ILibScratchPad2) + 1); } // Save the mesh server URL
+				if ((pLen = ILibSimpleDataStore_Get(agentHost->masterDb, "ServerID", ILibScratchPad2, (int)sizeof(ILibScratchPad2))) == 0) { MeshAgent_DeleteRegistryValue(hKey, "MeshServerId"); }
+				else { RegSetValueExA(hKey, "MeshServerId", 0, REG_SZ, (BYTE*)ILibScratchPad2, (int)strlen(ILibScratchPad2) + 1); } // Save the mesh server id
+				if ((pLen = ILibSimpleDataStore_Get(agentHost->masterDb, "WebProxy", ILibScratchPad2, (int)sizeof(ILibScratchPad2))) == 0) { MeshAgent_DeleteRegistryValue(hKey, "Proxy"); }
+				else { RegSetValueExA(hKey, "Proxy", 0, REG_SZ, (BYTE*)ILibScratchPad2, (int)strlen(ILibScratchPad2) + 1); } // Save the proxy
+				if ((pLen = ILibSimpleDataStore_Get(agentHost->masterDb, "Tag", ILibScratchPad2, (int)sizeof(ILibScratchPad2))) == 0) { MeshAgent_DeleteRegistryValue(hKey, "Tag"); }
+				else { RegSetValueExA(hKey, "Tag", 0, REG_SZ, (BYTE*)ILibScratchPad2, (int)strlen(ILibScratchPad2) + 1); } // Save the tag
 			}
 			else
 			{
@@ -5705,11 +5725,11 @@ int MeshAgent_AgentMode(MeshAgentHostContainer *agentHost, int paramLen, char **
 				if ((len > 0) && (tmp != NULL))
 				{
 					for (i = 0; i < len; i++) { if (tmp[i] == '+') { tmp[i] = '@'; } else if (tmp[i] == '/') { tmp[i] = '$'; } } // Replace + --> @ and / --> $
-					RegSetValueExA(hKey, "DiagnosticAgentNodeId", 0, REG_SZ, tmp, len);
+					RegSetValueExA(hKey, "DiagnosticAgentNodeId", 0, REG_SZ, tmp, len + 1);
 					free(tmp);
 					tmp = NULL;
 				}
-				else { RegDeleteKeyA(hKey, "DiagnosticAgentNodeId"); }
+				else { MeshAgent_DeleteRegistryValue(hKey, "DiagnosticAgentNodeId"); }
 			}
 
 			if (ILibSimpleDataStore_Get(agentHost->masterDb, "SelfNodeCert", NULL, 0) == 0)
