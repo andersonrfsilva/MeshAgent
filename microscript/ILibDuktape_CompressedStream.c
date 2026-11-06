@@ -14,13 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+#ifndef ILIB_COMPRESSEDSTREAM_NATIVE_ONLY
+#include "microscript/ILibDuktape_CompressedStream.h"
+#include "microscript/duktape.h"
+#endif
 #include "microstack/ILibParsers.h"
 #include "meshcore/zlib/zlib.h"
 extern uint32_t crc32(uint32_t crc, const unsigned char* buf, uint32_t len);
 
 #ifndef ILIB_COMPRESSEDSTREAM_NATIVE_ONLY
-#include "microscript/ILibDuktape_CompressedStream.h"
-#include "microscript/duktape.h"
 
 #include "microscript/ILibDuktape_Helpers.h"
 #include "microscript/ILibDuktapeModSearch.h"

@@ -106,7 +106,7 @@ static int stopService(SC_HANDLE service, const wchar_t *path)
 	SERVICE_STATUS control;
 	HANDLE process = NULL;
 	DWORD pid, checkpoint, interval;
-	ULONGLONG deadline, progress;
+	ULONGLONG deadline, progress, now;
 	int ok = 0, stalled = 0;
 	if (!status(service, &state)) { return 0; }
 	if (state.dwCurrentState == SERVICE_STOPPED) { return 1; }
@@ -137,7 +137,9 @@ static int stopService(SC_HANDLE service, const wchar_t *path)
 		interval = state.dwWaitHint / 10;
 		if (interval < 100) { interval = 100; }
 		if (interval > 1000) { interval = 1000; }
-		if (interval > deadline - GetTickCount64()) { interval = (DWORD)(deadline - GetTickCount64()); }
+		now = GetTickCount64();
+		if (now >= deadline) { break; }
+		if (interval > deadline - now) { interval = (DWORD)(deadline - now); }
 		Sleep(interval);
 	}
 	if (!processMatches(process, path) || !status(service, &state)) { goto done; }
@@ -233,6 +235,11 @@ static void uninstallMetadata(const wchar_t *directory)
 		if (result != ERROR_SUCCESS || type != REG_SZ || bytes < sizeof(wchar_t) || bytes > sizeof(location) || location[bytes / sizeof(wchar_t) - 1] != 0)
 		{
 			fprintf(stderr, "Uninstall metadata retained: no verified installation path.\n");
+			continue;
+		}
+		if (wcslen(location) < 3 || !iswalpha(location[0]) || location[1] != L':' || location[2] != L'\\')
+		{
+			fprintf(stderr, "Uninstall metadata retained: absolute installation path required.\n");
 			continue;
 		}
 		length = GetFullPathNameW(location, PATH_CAPACITY, full, NULL);
