@@ -23,6 +23,7 @@ limitations under the License.
 #endif
 
 #include "meshcore/agentcore.h"
+#include <limits.h>
 
 #if defined(WIN32) && !defined(_WIN32_WCE) && !defined(_MINCORE)
 #define _CRTDBG_MAP_ALLOC
@@ -44,6 +45,24 @@ char __agentExecPath[1024] = { 0 };
 #include <bsm/audit_session.h>
 #include <unistd.h>
 #endif
+
+static int Console_ParseAddress(const char *text, uint64_t *address)
+{
+	uint64_t value = 0, maximum = (uint64_t)(uintptr_t)-1;
+	unsigned int digit;
+	if (text == NULL || text[0] != '0' || text[1] != 'x' || text[2] == 0) { return 0; }
+	for (text += 2; *text != 0; ++text)
+	{
+		if (*text >= '0' && *text <= '9') { digit = *text - '0'; }
+		else if (*text >= 'a' && *text <= 'f') { digit = *text - 'a' + 10; }
+		else if (*text >= 'A' && *text <= 'F') { digit = *text - 'A' + 10; }
+		else { return 0; }
+		if (value > (maximum - digit) / 16) { return 0; }
+		value = value * 16 + digit;
+	}
+	*address = value;
+	return 1;
+}
 
 
 #ifdef WIN32
@@ -92,6 +111,13 @@ int wmain(int argc, char **wargv)
 int main(int argc, char **argv)
 #endif
 {
+#ifdef WIN32
+	if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32))
+	{
+		fprintf(stderr, "Unable to restrict DLL search: %lu\n", GetLastError());
+		return 1;
+	}
+#endif
 #ifdef _OPENBSD
 	realpath(argv[0], __agentExecPath);
 #endif
@@ -148,9 +174,30 @@ char* crashMemory = ILib_POSIX_InstallCrashHandler(argv[0]);
 		integratedJavaScriptLen = (int)strlen(argv[2]);
 		integratedJavaScript = ILibString_Copy(argv[2], (size_t)integratedJavaScriptLen);
 	} 
-	if (argc > 2 && strcmp(argv[1], "-b64exec") == 0)
+	if (argc > 1 && strcmp(argv[1], "-b64exec") == 0)
 	{
-		integratedJavaScriptLen = ILibBase64Decode((unsigned char *)argv[2], (const int)strlen(argv[2]), (unsigned char**)&integratedJavaScript);
+		size_t inputLen = argc > 2 ? strlen(argv[2]) : 0;
+		unsigned char *decodedScript = NULL;
+		int decodedLen = 0;
+		if (inputLen > 0 && inputLen <= (size_t)(INT_MAX / 3))
+		{
+			decodedLen = ILibBase64Decode((unsigned char *)argv[2], (int)inputLen, &decodedScript);
+		}
+		if (decodedLen <= 0)
+		{
+			free(decodedScript);
+			free(integratedJavaScript);
+			fprintf(stderr, "Invalid or empty base64 execution input\n");
+#ifdef WIN32
+			wmain_free(argv);
+#elif defined(_POSIX) && !defined(_NOILIBSTACKDEBUG)
+			if (crashMemory != NULL) { free(crashMemory); }
+#endif
+			return 1;
+		}
+		free(integratedJavaScript);
+		integratedJavaScript = (char*)decodedScript;
+		integratedJavaScriptLen = decodedLen;
 	}
 	if (argc > 1 && strcasecmp(argv[1], "-nodeid") == 0 && integratedJavaScriptLen == 0)
 	{
@@ -331,18 +378,17 @@ char* crashMemory = ILib_POSIX_InstallCrashHandler(argv[0]);
 	}
 #endif
 
-	if (argc > 2 && strcasecmp(argv[1], "-faddr") == 0)
+	if (argc > 1 && strcasecmp(argv[1], "-faddr") == 0)
 	{
-#if !defined(WIN32)
-		uint64_t addrOffset = 0;
-		sscanf(argv[2] + 2, "%016"PRIx64, &addrOffset);
-#elif defined(WIN64)
-		uint64_t addrOffset = 0;
-		sscanf_s(argv[2] + 2, "%016llx", &addrOffset);
-#else
-		uint32_t addrOffset = 0;
-		sscanf_s(argv[2] + 2, "%x", &addrOffset);
+		uint64_t addrOffset;
+		if (argc != 3 || !Console_ParseAddress(argv[2], &addrOffset))
+		{
+			fprintf(stderr, "Usage: -faddr 0x<hex-address>\n");
+#ifdef WIN32
+			wmain_free(argv);
 #endif
+			return 1;
+		}
 
 		ILibChain_DebugOffset(ILibScratchPad, sizeof(ILibScratchPad), (uint64_t)addrOffset);
 		printf("%s", ILibScratchPad);
