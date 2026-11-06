@@ -1,4 +1,4 @@
-/*   
+/*
 Copyright 2018 Intel Corporation
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,435 +14,303 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#if defined(WIN32) || defined (_WIN32_WCE)
-#ifndef MICROSTACK_NO_STDAFX
-#include "stdafx.h"
-#endif
-#endif
-
-#if defined(WIN32)
-#define _CRTDBG_MAP_ALLOC
-#ifdef _DEBUG
-#define DEBUG_NEW new(_NORMAL_BLOCK, __FILE__, __LINE__)
-#define new DEBUG_NEW
-#endif
-#endif
-
-#if defined(WINSOCK2)
-	#include <winsock2.h>
-	#include <ws2tcpip.h>
-#elif defined(WINSOCK1)
-	#include <winsock.h>
-	#include <wininet.h>
-#endif
-
-#include <io.h>
-#include <conio.h>
-#include <stdio.h>  
-#include <stdlib.h>  
+#include <winsock2.h>
 #include <windows.h>
-#include <process.h>
-#include <Tlhelp32.h>
-#include <winbase.h>
-#include <string.h>
-#include <signal.h>
-#include <shlobj.h>
+#include <shellapi.h>
+#include <stdio.h>
+#include <wchar.h>
 #include "..\microstack\ILibParsers.h"
+#include <wctype.h>
 #include "..\microstack\ILibSimpleDataStore.h"
 
-#if defined(WIN32) & !defined(_CONSOLE)
-#include "resource.h"
-#endif
+#define PATH_CAPACITY 32768
+#define STOP_TIMEOUT 30000
 
-#if defined(WIN32) && defined (_DEBUG)
-#include <crtdbg.h>
-#endif
-
-// The following macros set and clear, respectively, given bits
-// of the C runtime library debug flag, as specified by a bitmask.
-#ifdef   _DEBUG
-#define  SET_CRT_DEBUG_FIELD(a) \
-	_CrtSetDbgFlag((a) | _CrtSetDbgFlag(_CRTDBG_REPORT_FLAG))
-#define  CLEAR_CRT_DEBUG_FIELD(a) \
-	_CrtSetDbgFlag(~(a) & _CrtSetDbgFlag(_CRTDBG_REPORT_FLAG))
-#else
-#define  SET_CRT_DEBUG_FIELD(a)   ((void) 0)
-#define  CLEAR_CRT_DEBUG_FIELD(a) ((void) 0)
-#endif
-
-#ifdef MEMORY_CHECK
-#ifdef WIN32
-// This routine place comments at the head of a section of debug output
-void OutputHeading( const char * explanation )
+static int failure(const char *operation)
 {
-	_RPT1( _CRT_WARN, "\n\n%s:\n**************************************************************************\n", explanation );
-}
-#endif
-#endif
-
-void BreakSink(int s)
-{
-	UNREFERENCED_PARAMETER( s );
-	signal(SIGINT, SIG_IGN);	// To ignore any more ctrl-c interrupts
-	// TODO
-}
-
-// Return 1 if the file exists
-int isFileExists(char *filePath)
-{
-#ifdef WIN32
-	return(_access(filePath, 0) == 0 ? 1 : 0);
-#else
-	return(access(filePath, 0) == 0 ? 1 : 0);
-#endif
-}
-
-// Find a process by name and kill it.
-void killProcess(char *name)
-{
-	PROCESSENTRY32 pEntry;
-	HANDLE hSnapShot = CreateToolhelp32Snapshot(TH32CS_SNAPALL, 0);
-	pEntry.dwSize = sizeof(pEntry);
-	BOOL hRes = Process32First(hSnapShot, &pEntry);
-	while (hRes) {
-		if (strcmp(pEntry.szExeFile, name) == 0) {
-			HANDLE hProc = OpenProcess(PROCESS_TERMINATE, 0, (DWORD)pEntry.th32ProcessID);
-			if (hProc != NULL) {
-				printf("Terminating process %p.\r\n", hProc);
-				TerminateProcess(hProc, 9);
-				CloseHandle(hProc);
-			}
-		}
-		hRes = Process32Next(hSnapShot, &pEntry);
-	}
-	CloseHandle(hSnapShot);
-}
-
-// Find a process by name and kill it.
-void killProcess2(char *name)
-{
-	snprintf(ILibScratchPad2, sizeof(ILibScratchPad2), "taskkill /F /T /IM %s", name);
-	system(ILibScratchPad2);
-}
-
-// Find a process by name and kill it.
-void killService(char *servicename)
-{
-	snprintf(ILibScratchPad2, sizeof(ILibScratchPad2), "taskkill /F /FI \"SERVICES eq %s\"", servicename);
-	system(ILibScratchPad2);
-}
-
-
-// Uninstall a service
-int UninstallService(TCHAR* serviceName)
-{
-	int r = 0;
-	SC_HANDLE serviceControlManager = OpenSCManager(0, 0, SC_MANAGER_CONNECT);
-
-	if (serviceControlManager)
-	{
-		SC_HANDLE service = OpenService(serviceControlManager, serviceName, SERVICE_QUERY_STATUS | DELETE);
-		if (service)
-		{
-			SERVICE_STATUS serviceStatusEx;
-			if (QueryServiceStatus(service, &serviceStatusEx))
-			{
-				if (serviceStatusEx.dwCurrentState == SERVICE_STOPPED)
-				{
-					if (DeleteService(service))
-					{
-						printf("Mesh service removed successfully.\r\n");
-						r = 1;
-					}
-					else
-					{
-						DWORD dwError = GetLastError();
-						if (dwError == ERROR_ACCESS_DENIED) {
-							printf("Access denied while trying to remove mesh service.\r\n");
-						}
-						else if (dwError == ERROR_INVALID_HANDLE) {
-							printf("Handle invalid while trying to remove mesh service.\r\n");
-						}
-						else if (dwError == ERROR_SERVICE_MARKED_FOR_DELETE) {
-							printf("Mesh service already marked for deletion.\r\n");
-						}
-					}
-				}
-				else
-				{
-					r = 2;
-					printf("Mesh service is still running.\r\n");
-				}
-			}
-			CloseServiceHandle(service);
-		}
-		CloseServiceHandle(serviceControlManager);
-	}
-	return r;
-}
-
-// SERVICE_STOPPED				  1    The service is not running.
-// SERVICE_START_PENDING		  2    The service is starting.
-// SERVICE_STOP_PENDING			  3    The service is stopping.
-// SERVICE_RUNNING				  4    The service is running.
-// SERVICE_CONTINUE_PENDING		  5    The service continue is pending.
-// SERVICE_PAUSE_PENDING		  6    The service pause is pending.
-// SERVICE_PAUSED				  7    The service is paused.
-// SERVICE_NOT_INSTALLED		100    The service is not installed.
-int GetServiceState(LPCSTR servicename)
-{
-	int r = 0;
-	SC_HANDLE serviceControlManager = OpenSCManager(0, 0, SC_MANAGER_CONNECT);
-
-	if (serviceControlManager)
-	{
-		SC_HANDLE service = OpenService(serviceControlManager, servicename, SERVICE_QUERY_STATUS | DELETE);
-		if (service)
-		{
-			SERVICE_STATUS serviceStatusEx;
-			if (QueryServiceStatus(service, &serviceStatusEx))
-			{
-				r = serviceStatusEx.dwCurrentState;
-			}
-			CloseServiceHandle(service);
-		}
-		else
-		{
-			r = 100;
-		}
-		CloseServiceHandle(serviceControlManager);
-	}
-	return r;
-}
-
-// Start a Windows service
-int LaunchService(LPCSTR servicename)
-{
-	int r = 0;
-	SC_HANDLE serviceControlManager = OpenSCManager(0, 0, SERVICE_QUERY_STATUS | SERVICE_START);
-
-	if (serviceControlManager)
-	{
-		SC_HANDLE service = OpenService(serviceControlManager, servicename, SERVICE_QUERY_STATUS | SERVICE_START);
-		if (service)
-		{
-			SERVICE_STATUS serviceStatusEx;
-			if (QueryServiceStatus(service, &serviceStatusEx))
-			{
-				if (serviceStatusEx.dwCurrentState == SERVICE_STOPPED) { if (StartService(service, 0, NULL) == TRUE) { r = 1; printf("Started service.\r\n"); } }
-				else { r = 2; }
-			}
-			CloseServiceHandle(service);
-		}
-		CloseServiceHandle(serviceControlManager);
-	}
-	return r;
-}
-
-// Stop a Windows service
-int StopService(LPCSTR servicename)
-{
-	int r = 0;
-	SC_HANDLE serviceControlManager = OpenSCManager(0, 0, SERVICE_QUERY_STATUS | SERVICE_STOP);
-
-	if (serviceControlManager)
-	{
-		SC_HANDLE service = OpenService(serviceControlManager, servicename, SERVICE_QUERY_STATUS | SERVICE_STOP);
-		if (service)
-		{
-			SERVICE_STATUS serviceStatusEx;
-			if (QueryServiceStatus(service, &serviceStatusEx))
-			{
-				if (serviceStatusEx.dwCurrentState != SERVICE_STOPPED)
-				{
-					if (ControlService(service, SERVICE_CONTROL_STOP, &serviceStatusEx) == FALSE)
-					{
-						// TODO: Unable to stop service
-						printf("Unable to stop service.\r\n");
-					}
-					else
-					{
-						printf("Stopped service.\r\n");
-						Sleep(3000);
-						r = 1;
-					}
-				}
-			}
-			CloseServiceHandle(service);
-		}
-		CloseServiceHandle(serviceControlManager);
-	}
-	return r;
-}
-
-void removeDir(char* dir)
-{
-	SHFILEOPSTRUCT file_op = {
-		NULL,
-		FO_DELETE,
-		dir,
-		"",
-		FOF_NOCONFIRMATION |
-		FOF_NOERRORUI |
-		FOF_SILENT,
-		FALSE,
-		0,
-		"" };
-	int r = SHFileOperation(&file_op);
-	if (r == 0) {
-		printf("Removed folder: %s.\r\n", dir);
-	} else {
-		if (r != 124) { printf("Unable to remove folder (%d): %s.\r\n", r, dir); }
-	}
-}
-
-// Remove CoreModule from the .db file
-void removeMeshCore(char* file) {
-	if (ILibSimpleDataStore_Exists(file) != 1) return;
-	void* ILibSimpleDataStore = ILibSimpleDataStore_Create(file);
-	if (ILibSimpleDataStore == NULL) return;
-	printf("Checking %s...\r\n", file);
-
-	if (ILibSimpleDataStore_Get(ILibSimpleDataStore, "CoreModule", NULL, 0) != 0) {
-		if (ILibSimpleDataStore_Delete(ILibSimpleDataStore, "CoreModule") == 1) {
-			printf("Removed CoreModule.\r\n");
-			ILibSimpleDataStore_Compact(ILibSimpleDataStore); // While we are at it, compact the .db file.
-		}
-	}
-	
-	ILibSimpleDataStore_Close(ILibSimpleDataStore);
-}
-
-int main(int argc, char **argv)
-{
-	// Shutdown on Ctrl + C
-	signal(SIGINT, BreakSink);
-
-#ifdef _POSIX
-	signal(SIGPIPE, SIG_IGN);
-#ifdef _DEBUG
-	//mtrace();
-#endif
-#endif
-
-#ifdef MEMORY_CHECK
-#ifdef WIN32
-	//SET_CRT_DEBUG_FIELD( _CRTDBG_DELAY_FREE_MEM_DF );
-	_CrtSetDbgFlag( _CRTDBG_ALLOC_MEM_DF | _CRTDBG_LEAK_CHECK_DF | _CRTDBG_CHECK_ALWAYS_DF);
-#endif
-#endif
-
-	if ((argc == 2) && (strcasecmp(argv[1], "reset") == 0)) {
-		int i;
-		char targetexe[_MAX_PATH + 40];
-		size_t targetexelen = 0;
-
-		// Reset the mesh agent & clear the core
-		printf("Attempting MeshAgent Reset...\r\n");
-
-		// Kill the agent 3 different ways.
-		killProcess("meshagent.exe");
-		killProcess2("meshagent.exe");
-		killService("Mesh Agent");
-		Sleep(1000);
-
-		// Stop the service
-		i = GetServiceState("Mesh Agent");
-		if (i == 100) { printf("Mesh Agent is not installed.\r\n"); return; }
-		if (i != 1) { StopService("Mesh Agent"); }
-
-		// Remove the core from the .db file
-		if (SHGetFolderPathA(NULL, CSIDL_PROGRAM_FILES | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, targetexe) != S_FALSE) {
-			targetexelen = strnlen_s(targetexe, _MAX_PATH + 40);
-			memcpy_s(targetexe + targetexelen, _MAX_PATH + 40 - targetexelen, "\\Mesh Agent\\MeshAgent.db\0", 25);
-			removeMeshCore(targetexe);
-		} else {
-			removeMeshCore("C:\\Program Files\\Mesh Agent\\MeshAgent.db");
-		}
-
-		// Remove the core from the .db file
-		if (SHGetFolderPathA(NULL, CSIDL_PROGRAM_FILESX86 | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, targetexe) != S_FALSE) {
-			targetexelen = strnlen_s(targetexe, _MAX_PATH + 40);
-			memcpy_s(targetexe + targetexelen, _MAX_PATH + 40 - targetexelen, "\\Mesh Agent\\MeshAgent.db\0", 25);
-			removeMeshCore(targetexe);
-		} else {
-			removeMeshCore("C:\\Program Files (x86)\\Mesh Agent\\MeshAgent.db");
-		}
-
-		// Start the agent again
-		LaunchService("Mesh Agent");
-		printf("Done.\r\n");
-	} else if ((argc == 2) && (strcasecmp(argv[1], "remove") == 0)) {
-		int i;
-
-		printf("Attempting MeshAgent Removal...\r\n");
-
-		// Kill the agent 3 different ways.
-		killProcess("meshagent.exe");
-		killProcess2("meshagent.exe");
-		killService("Mesh Agent");
-		Sleep(1000);
-
-		// Stop & remove the service
-		i = GetServiceState("Mesh Agent");
-		if (i != 100) {
-			if (i != 1) { StopService("Mesh Agent"); }
-			UninstallService("Mesh Agent");
-		}
-		i = GetServiceState("Mesh Agent v2");
-		if (i != 100) {
-			if (i != 1) { StopService("Mesh Agent v2"); }
-			UninstallService("Mesh Agent v2");
-		}
-
-		// Remove the MeshAgent v1 registry keys if present
-		if (RegDeleteKeyEx(HKEY_LOCAL_MACHINE, "Software\\Open Source\\MeshAgent", KEY_WOW64_32KEY, 0) == ERROR_SUCCESS) { printf("Removed WOW64 registry key: LOCALMACHINE\\Software\\Open Source\\MeshAgent.\r\n"); }
-		if (RegDeleteKeyEx(HKEY_CURRENT_USER, "Software\\Open Source\\MeshAgent", KEY_WOW64_32KEY, 0) == ERROR_SUCCESS) { printf("Removed WOW64 registry key: CURRENTUSER\\Software\\Open Source\\MeshAgent.\r\n"); }
-		if (RegDeleteKey(HKEY_LOCAL_MACHINE, "Software\\Open Source\\MeshAgent") == ERROR_SUCCESS) { printf("Removed registry key: LOCALMACHINE\\Software\\Open Source\\MeshAgent.\r\n"); }
-		if (RegDeleteKey(HKEY_CURRENT_USER, "Software\\Open Source\\MeshAgent") == ERROR_SUCCESS) { printf("Removed registry key: CURRENTUSER\\Software\\Open Source\\MeshAgent.\r\n"); }
-
-		// Remove the MeshAgent v2 registry keys if present
-		if (RegDeleteKeyEx(HKEY_LOCAL_MACHINE, "Software\\Open Source\\MeshAgent2", KEY_WOW64_32KEY, 0) == ERROR_SUCCESS) { printf("Removed WOW64 registry key: LOCALMACHINE\\Software\\Open Source\\MeshAgent2.\r\n"); }
-		if (RegDeleteKeyEx(HKEY_CURRENT_USER, "Software\\Open Source\\MeshAgent2", KEY_WOW64_32KEY, 0) == ERROR_SUCCESS) { printf("Removed WOW64 registry key: CURRENTUSER\\Software\\Open Source\\MeshAgent2.\r\n"); }
-		if (RegDeleteKey(HKEY_LOCAL_MACHINE, "Software\\Open Source\\MeshAgent2") == ERROR_SUCCESS) { printf("Removed registry key: LOCALMACHINE\\Software\\Open Source\\MeshAgent2.\r\n"); }
-		if (RegDeleteKey(HKEY_CURRENT_USER, "Software\\Open Source\\MeshAgent2") == ERROR_SUCCESS) { printf("Removed registry key: CURRENTUSER\\Software\\Open Source\\MeshAgent2.\r\n"); }
-
-		// Remove windows service keys
-		if (RegDeleteKeyEx(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\Mesh Agent", KEY_WOW64_32KEY, 0) == ERROR_SUCCESS) { printf("Removed service keys.\r\n"); }
-		if (RegDeleteKey(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\Mesh Agent") == ERROR_SUCCESS) { printf("Removed service keys.\r\n"); }
-
-		// Remove uninstall icon if present
-		if (RegDeleteKeyEx(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MeshCentralAgent", KEY_WOW64_32KEY, 0) == ERROR_SUCCESS) { printf("Removed WOW64 uninstall icon.\r\n"); }
-		if (RegDeleteKey(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MeshCentralAgent") == ERROR_SUCCESS) { printf("Removed uninstall icon.\r\n"); }
-
-		// Remote mesh agent folder
-		removeDir("C:\\Program Files\\Mesh Agent\\");
-		removeDir("C:\\Program Files (x86)\\Mesh Agent\\");
-	} else {
-		// Display help
-		printf("MeshCentral Agent Reset & Removal Tool v1. Usage:\r\n\r\n");
-		printf("  MeshReset [RESET|REMOVE]\r\n");
-		printf("\r\nThis tool should run with administrator privilages.\r\n");
-	}
-
-#ifdef MEMORY_CHECK
-#ifdef WIN32
-	OutputHeading("Generating the final memory leak report\r\n");
-	_CrtCheckMemory();
-	_CrtDumpMemoryLeaks();
-#endif
-#endif
-
-#ifdef _POSIX
-#ifdef _DEBUG
-    //muntrace();
-#endif
-#endif
-
-#ifdef _POSIX
-	exit(EXIT_SUCCESS);
-#else
+	fprintf(stderr, "%s failed (Windows error %lu).\n", operation, GetLastError());
 	return 0;
-#endif
 }
 
+static int status(SC_HANDLE service, SERVICE_STATUS_PROCESS *value)
+{
+	DWORD size;
+	return QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, (BYTE*)value, sizeof(*value), &size) ? 1 : failure("QueryServiceStatusEx");
+}
+
+static int canonical(const wchar_t *path, wchar_t *result)
+{
+	HANDLE file;
+	DWORD length, attributes;
+	if (!((iswalpha(path[0]) && path[1] == L':' && path[2] == L'\\') || (path[0] == L'\\' && path[1] == L'\\')))
+	{
+		SetLastError(ERROR_BAD_PATHNAME);
+		return failure("Absolute executable path required");
+	}
+	attributes = GetFileAttributesW(path);
+	if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) { return failure("Executable file required"); }
+	file = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (file == INVALID_HANDLE_VALUE) { return failure("Open executable path"); }
+	length = GetFinalPathNameByHandleW(file, result, PATH_CAPACITY, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+	CloseHandle(file);
+	if (!length || length >= PATH_CAPACITY) { return failure("Canonical executable path"); }
+	return 1;
+}
+
+static int configuredPath(SC_HANDLE service, wchar_t *path)
+{
+	DWORD bytes = 0;
+	QUERY_SERVICE_CONFIGW *config;
+	wchar_t **args;
+	int count, ok = 0;
+	QueryServiceConfigW(service, NULL, 0, &bytes);
+	if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) { return failure("QueryServiceConfigW size"); }
+	config = (QUERY_SERVICE_CONFIGW*)malloc(bytes);
+	if (config == NULL) { return 0; }
+	if (!QueryServiceConfigW(service, config, bytes, &bytes)) { failure("QueryServiceConfigW"); goto done; }
+	if (config->dwServiceType != SERVICE_WIN32_OWN_PROCESS)
+	{
+		fprintf(stderr, "Only a dedicated own-process service can be reset.\n");
+		goto done;
+	}
+	args = CommandLineToArgvW(config->lpBinaryPathName, &count);
+	if (args == NULL) { failure("Parse service executable"); goto done; }
+	if (count > 0 && wcslen(args[0]) > 4 && _wcsicmp(args[0] + wcslen(args[0]) - 4, L".exe") == 0)
+	{
+		ok = canonical(args[0], path);
+	}
+	else { fprintf(stderr, "Missing or ambiguous service executable path.\n"); }
+	LocalFree(args);
+ done:
+	free(config);
+	return ok;
+}
+
+static int processMatches(HANDLE process, const wchar_t *path)
+{
+	wchar_t image[PATH_CAPACITY], resolved[PATH_CAPACITY];
+	DWORD size = PATH_CAPACITY;
+	if (!QueryFullProcessImageNameW(process, 0, image, &size)) { return failure("QueryFullProcessImageNameW"); }
+	if (!canonical(image, resolved)) { return 0; }
+	if (_wcsicmp(path, resolved) != 0)
+	{
+		fprintf(stderr, "Service process path does not match its configured executable.\n");
+		return 0;
+	}
+	return 1;
+}
+
+static int stopService(SC_HANDLE service, const wchar_t *path)
+{
+	SERVICE_STATUS_PROCESS state;
+	SERVICE_STATUS control;
+	HANDLE process = NULL;
+	DWORD pid, checkpoint, interval;
+	ULONGLONG deadline, progress, now;
+	int ok = 0, stalled = 0;
+	if (!status(service, &state)) { return 0; }
+	if (state.dwCurrentState == SERVICE_STOPPED) { return 1; }
+	pid = state.dwProcessId;
+	if (!pid) { fprintf(stderr, "Service has no stable process identity.\n"); return 0; }
+	process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
+	if (process == NULL) { return failure("Open service process"); }
+	if (!processMatches(process, path)) { goto done; }
+	if (!status(service, &state) || state.dwProcessId != pid) { goto done; }
+	if (state.dwCurrentState != SERVICE_STOP_PENDING && !ControlService(service, SERVICE_CONTROL_STOP, &control))
+	{
+		if (GetLastError() != ERROR_SERVICE_NOT_ACTIVE) { failure("ControlService STOP"); goto done; }
+	}
+	progress = GetTickCount64();
+	deadline = progress + STOP_TIMEOUT;
+	checkpoint = state.dwCheckPoint;
+	while (GetTickCount64() < deadline)
+	{
+		if (!status(service, &state)) { goto done; }
+		if (state.dwCurrentState == SERVICE_STOPPED) { ok = 1; goto done; }
+		if (state.dwProcessId != pid) { fprintf(stderr, "Service process identity changed.\n"); goto done; }
+		if (state.dwCheckPoint != checkpoint) { checkpoint = state.dwCheckPoint; progress = GetTickCount64(); stalled = 0; }
+		if (!stalled && state.dwWaitHint && GetTickCount64() - progress > state.dwWaitHint)
+		{
+			fprintf(stderr, "Service stop checkpoint stalled; waiting until the stop deadline.\n");
+			stalled = 1;
+		}
+		interval = state.dwWaitHint / 10;
+		if (interval < 100) { interval = 100; }
+		if (interval > 1000) { interval = 1000; }
+		now = GetTickCount64();
+		if (now >= deadline) { break; }
+		if (interval > deadline - now) { interval = (DWORD)(deadline - now); }
+		Sleep(interval);
+	}
+	if (!processMatches(process, path) || !status(service, &state)) { goto done; }
+	if (state.dwCurrentState == SERVICE_STOPPED) { ok = 1; goto done; }
+	if (state.dwProcessId != pid || state.dwCurrentState != SERVICE_STOP_PENDING || WaitForSingleObject(process, 0) != WAIT_TIMEOUT)
+	{
+		fprintf(stderr, "Refusing forced stop: process identity or service state changed.\n");
+		goto done;
+	}
+	if (!TerminateProcess(process, ERROR_SERVICE_REQUEST_TIMEOUT)) { failure("Terminate verified service process"); goto done; }
+	if (WaitForSingleObject(process, 5000) != WAIT_OBJECT_0) { fprintf(stderr, "Process termination was not confirmed.\n"); goto done; }
+	deadline = GetTickCount64() + 5000;
+	do
+	{
+		if (!status(service, &state)) { goto done; }
+		if (state.dwCurrentState == SERVICE_STOPPED) { ok = 1; goto done; }
+		Sleep(100);
+	} while (GetTickCount64() < deadline);
+ done:
+	CloseHandle(process);
+	if (!ok) { fprintf(stderr, "Service stop not confirmed; no datastore or files changed.\n"); }
+	return ok;
+}
+
+static int resetDatabase(const wchar_t *path)
+{
+	char utf8[PATH_CAPACITY * 3];
+	ILibSimpleDataStore db;
+	int ok = 1;
+	DWORD attributes = GetFileAttributesW(path);
+	if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+	{
+		return failure("Verified adjacent database required");
+	}
+	if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, utf8, sizeof(utf8), NULL, NULL)) { return failure("Database UTF-8 path"); }
+	db = ILibSimpleDataStore_Create(utf8);
+	if (db == NULL) { fprintf(stderr, "Cannot open database.\n"); return 0; }
+	if (ILibSimpleDataStore_IsCacheOnly(db)) { ok = 0; }
+	else if (ILibSimpleDataStore_GetHash(db, "CoreModule") != NULL)
+	{
+		ok = ILibSimpleDataStore_Delete(db, "CoreModule") == 1;
+		ILibSimpleDataStore_ConfigCompact(db, 0);
+		if (ok) { ok = ILibSimpleDataStore_Compact(db) == 0; }
+		if (ok) { ok = ILibSimpleDataStore_GetHash(db, "CoreModule") == NULL; }
+	}
+	ILibSimpleDataStore_Close(db);
+	if (!ok) { fprintf(stderr, "Database reset failed; service remains stopped.\n"); }
+	return ok;
+}
+
+static int restartService(SC_HANDLE service)
+{
+	SERVICE_STATUS_PROCESS state;
+	ULONGLONG deadline = GetTickCount64() + STOP_TIMEOUT;
+	if (!StartServiceW(service, 0, NULL)) { return failure("StartServiceW"); }
+	do
+	{
+		if (!status(service, &state)) { return 0; }
+		if (state.dwCurrentState == SERVICE_RUNNING) { return 1; }
+		if (state.dwCurrentState != SERVICE_START_PENDING) { break; }
+		Sleep(100);
+	} while (GetTickCount64() < deadline);
+	fprintf(stderr, "Service restart was not confirmed.\n");
+	return 0;
+}
+
+static int deleteFile(const wchar_t *path)
+{
+	DWORD attributes = GetFileAttributesW(path);
+	if (attributes == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) { return 1; }
+	if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+	{
+		return failure("Refusing unverified installation artifact");
+	}
+	return DeleteFileW(path) ? 1 : failure("Delete selected installation artifact");
+}
+
+static void uninstallMetadata(const wchar_t *directory)
+{
+	const wchar_t *key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MeshCentralAgent";
+	REGSAM views[] = { KEY_WOW64_32KEY, KEY_WOW64_64KEY };
+	int i;
+	for (i = 0; i < 2; ++i)
+	{
+		HKEY handle;
+		wchar_t location[PATH_CAPACITY], full[PATH_CAPACITY];
+		DWORD type, bytes = sizeof(location), length;
+		LONG result = RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_QUERY_VALUE | views[i], &handle);
+		if (result == ERROR_FILE_NOT_FOUND) { continue; }
+		if (result != ERROR_SUCCESS) { fprintf(stderr, "Uninstall metadata retained: cannot inspect installation path.\n"); continue; }
+		result = RegQueryValueExW(handle, L"InstallLocation", NULL, &type, (BYTE*)location, &bytes);
+		CloseHandle(handle);
+		if (result != ERROR_SUCCESS || type != REG_SZ || bytes < sizeof(wchar_t) || bytes > sizeof(location) || location[bytes / sizeof(wchar_t) - 1] != 0)
+		{
+			fprintf(stderr, "Uninstall metadata retained: no verified installation path.\n");
+			continue;
+		}
+		if (wcslen(location) < 3 || !iswalpha(location[0]) || location[1] != L':' || location[2] != L'\\')
+		{
+			fprintf(stderr, "Uninstall metadata retained: absolute installation path required.\n");
+			continue;
+		}
+		length = GetFullPathNameW(location, PATH_CAPACITY, full, NULL);
+		if (length && length < PATH_CAPACITY && full[length - 1] == L'\\') { full[--length] = 0; }
+		if (length && length < PATH_CAPACITY && _wcsicmp(full, directory + 4) == 0)
+		{
+			if (RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key, views[i], 0) != ERROR_SUCCESS) { fprintf(stderr, "Matching uninstall metadata could not be removed.\n"); }
+		}
+		else { fprintf(stderr, "Uninstall metadata retained: installation path does not match selected service.\n"); }
+	}
+}
+
+static void usage(void)
+{
+	puts("MeshCentral Agent Reset & Removal Tool\n\nUsage:\n  MeshReset64.exe RESET <service-name>\n  MeshReset64.exe REMOVE <service-name>\n\nRun mutations with administrator privileges. Only the named service is targeted.\nRESET removes CoreModule from its adjacent .db, then restarts the selected service.\nREMOVE deletes the selected service, executable and adjacent .db; unrelated files remain.");
+}
+
+int wmain(int argc, wchar_t **argv)
+{
+	SC_HANDLE manager = NULL, service = NULL;
+	wchar_t executable[PATH_CAPACITY], database[PATH_CAPACITY], directory[PATH_CAPACITY];
+	wchar_t *extension, *slash;
+	int remove, ok = 0;
+	ULONGLONG deadline;
+	if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) { failure("SetDefaultDllDirectories"); return 1; }
+	if (argc == 1 || (argc == 2 && wcscmp(argv[1], L"-?") == 0)) { usage(); return 0; }
+	if (argc != 3 || !argv[2][0] || (_wcsicmp(argv[1], L"RESET") != 0 && _wcsicmp(argv[1], L"REMOVE") != 0)) { usage(); return 1; }
+	remove = _wcsicmp(argv[1], L"REMOVE") == 0;
+	manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+	if (manager == NULL) { failure("OpenSCManagerW"); goto done; }
+	service = OpenServiceW(manager, argv[2], SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP | (remove ? DELETE : SERVICE_START));
+	if (service == NULL) { failure("Open selected service"); goto done; }
+	if (!configuredPath(service, executable)) { goto done; }
+	wcscpy_s(database, PATH_CAPACITY, executable);
+	extension = wcsrchr(database, L'.');
+	slash = wcsrchr(database, L'\\');
+	if (extension == NULL || slash == NULL || extension < slash || _wcsicmp(extension, L".exe") != 0) { fprintf(stderr, "Invalid executable extension.\n"); goto done; }
+	wcscpy_s(extension, PATH_CAPACITY - (extension - database), L".db");
+	wcscpy_s(directory, PATH_CAPACITY, executable);
+	*wcsrchr(directory, L'\\') = 0;
+	if (wcslen(directory) <= 7) { fprintf(stderr, "Refusing an installation at a directory root.\n"); goto done; }
+	if (!stopService(service, executable)) { goto done; }
+	if (!remove)
+	{
+		ok = resetDatabase(database) && restartService(service);
+		goto done;
+	}
+	if (!DeleteService(service) && GetLastError() != ERROR_SERVICE_MARKED_FOR_DELETE) { failure("Delete selected service"); goto done; }
+	CloseServiceHandle(service);
+	service = NULL;
+	deadline = GetTickCount64() + STOP_TIMEOUT;
+	do
+	{
+		SC_HANDLE pending = OpenServiceW(manager, argv[2], SERVICE_QUERY_STATUS);
+		if (pending == NULL)
+		{
+			if (GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) { ok = 1; break; }
+			if (GetLastError() != ERROR_SERVICE_MARKED_FOR_DELETE) { failure("Check service deletion"); goto done; }
+		}
+		else { CloseServiceHandle(pending); }
+		Sleep(100);
+	} while (GetTickCount64() < deadline);
+	if (!ok) { fprintf(stderr, "Service deletion pending; installation files retained.\n"); goto done; }
+	ok = deleteFile(database) && deleteFile(executable);
+	if (ok)
+	{
+		uninstallMetadata(directory);
+		if (!RemoveDirectoryW(directory)) { fprintf(stderr, "Installation directory retained; unrelated files are not removed.\n"); }
+	}
+ done:
+	if (service != NULL) { CloseServiceHandle(service); }
+	if (manager != NULL) { CloseServiceHandle(manager); }
+	return ok ? 0 : 1;
+}
