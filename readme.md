@@ -257,6 +257,10 @@ On Windows, `child-container` and `win-dispatcher` start a helper process (for e
 * Pipes are writable by all users only when the caller names another user (`options.user` or `options.uid`), because a cross-session helper needs access to the pipe. Same-owner launches use the default pipe ACL.
 * The token is not an isolation boundary against administrators, or against local users who can read the helper's command line.
 
+## Native regression integration
+
+`make test` runs the combined ASan/UBSan native suites. Digest and WebSocket fixtures use distinct session helpers. Failed datastore compaction rebuilds its in-memory index without truncating the original file; normal open-time repair remains unchanged.
+
 ## Feedback
 If you encounter a problem or have a suggestion to improve the product, you may file an [issue report](https://github.com/Ylianst/MeshAgent/issues/)
 

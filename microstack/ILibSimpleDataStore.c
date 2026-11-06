@@ -504,6 +504,40 @@ void ILibSimpleDataStore_RebuildKeyTable(ILibSimpleDataStore_Root *root)
 	}
 }
 
+// Failed compaction must restore offsets without repairing or replacing the original file.
+static void ILibSimpleDataStore_RebuildCompactIndex(ILibSimpleDataStore_Root *root)
+{
+	ILibSimpleDataStore_RecordHeader_NG *node;
+	ILibSimpleDataStore_TableEntry *entry;
+	ILibHashtable_ClearEx(root->keyTable, ILibSimpleDataStore_TableClear_Sink, root);
+	fseek(root->dataFile, 0, SEEK_END);
+	root->fileSize = ILibSimpleDataStore_GetPosition(root->dataFile);
+	fseek(root->dataFile, 0, SEEK_SET);
+	root->dirtySize = 0;
+	while ((node = ILibSimpleDataStore_ReadNextRecord(root, 0)) != NULL)
+	{
+		entry = (ILibSimpleDataStore_TableEntry*)ILibHashtable_Get(root->keyTable, NULL, node->key, node->keyLen);
+		if (node->valueLength > 0)
+		{
+			if (entry == NULL)
+			{
+				entry = (ILibSimpleDataStore_TableEntry*)ILibMemory_Allocate(sizeof(ILibSimpleDataStore_TableEntry), 0, NULL, NULL);
+			}
+			else { root->dirtySize += entry->valueLength; }
+			memcpy_s(entry->valueHash, sizeof(entry->valueHash), node->hash, SHA384HASHSIZE);
+			entry->valueLength = node->valueLength;
+			entry->valueOffset = ILibSimpleDataStore_RecordHeader_ValueOffset(node);
+			ILibHashtable_Put(root->keyTable, NULL, node->key, node->keyLen, entry);
+		}
+		else if (entry != NULL)
+		{
+			root->dirtySize += entry->valueLength;
+			ILibHashtable_Remove(root->keyTable, NULL, node->key, node->keyLen);
+			free(entry);
+		}
+	}
+}
+
 // Open the data store file
 FILE* ILibSimpleDataStore_OpenFileEx3(char* filePath, int forceTruncateIfNonZero, int readonly, int *created)
 {
@@ -1143,8 +1177,7 @@ __EXPORT_TYPE int ILibSimpleDataStore_Compact(ILibSimpleDataStore dataStore)
 #ifndef WIN32
 		if (retVal != 0 && root->dataFile != NULL)
 		{
-			root->dirtySize = 0;
-			ILibSimpleDataStore_RebuildKeyTable(root);
+			ILibSimpleDataStore_RebuildCompactIndex(root);
 			remove(tmp);
 		}
 #endif
@@ -1156,8 +1189,7 @@ __EXPORT_TYPE int ILibSimpleDataStore_Compact(ILibSimpleDataStore dataStore)
 		fclose(compacted);
 		remove(tmp);
 		clearerr(root->dataFile);
-		root->dirtySize = 0;
-		ILibSimpleDataStore_RebuildKeyTable(root);
+		ILibSimpleDataStore_RebuildCompactIndex(root);
 	}
 
 	free(tmp); // Free the temporary file name
