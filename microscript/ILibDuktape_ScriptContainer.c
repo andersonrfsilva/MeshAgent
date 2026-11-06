@@ -2712,6 +2712,7 @@ void ILibDuktape_Polyfills_promise_wait(duk_context *ctx)
 	ILibDuktape_CreateInstanceMethod(ctx, "wait", ILibDuktape_Polyfills_promise_wait_impl, DUK_VARARGS);
 	duk_pop(ctx);										// ...
 }
+duk_ret_t ILibDuktape_PAC_MyIPAddress(duk_context *ctx);
 duk_ret_t ILibDuktape_PAC_Impl(duk_context *ctx)
 {
 	duk_push_current_function(ctx);
@@ -2722,14 +2723,18 @@ duk_ret_t ILibDuktape_PAC_Impl(duk_context *ctx)
 	unsigned short port;
 	char *path;
 
-	duk_push_sprintf(ex, "function myIpAddress() { return('%s'); }", fqdn);
-	duk_eval_noresult(ex);
+	duk_push_c_function(ex, ILibDuktape_PAC_MyIPAddress, 0);
+	duk_push_string(ex, fqdn);
+	duk_put_prop_string(ex, -2, "fqdn");
+	duk_put_global_string(ex, "myIpAddress");
 
 	ILibParseUri(url, &addr, &port, &path, NULL);
-	duk_push_sprintf(ex, "FindProxyForURL('%s', '%s');", url, addr);
-	if (duk_peval(ex) != 0)
+	duk_get_global_string(ex, "FindProxyForURL");
+	duk_push_string(ex, url);
+	duk_push_string(ex, addr);
+	if (duk_pcall(ex, 2) != 0)
 	{
-		sprintf_s(ILibScratchPad, sizeof(ILibScratchPad), (char*)duk_safe_to_string(ex, -1));
+		sprintf_s(ILibScratchPad, sizeof(ILibScratchPad), "%s", (char*)duk_safe_to_string(ex, -1));
 		duk_pop(ex);
 		return(ILibDuktape_Error(ctx, "Error: %s", ILibScratchPad));
 	}
@@ -2749,7 +2754,8 @@ duk_ret_t ILibDuktape_PAC_Impl(duk_context *ctx)
 }
 duk_ret_t ILibDuktape_PAC_MyIPAddress(duk_context *ctx)
 {
-	duk_push_string(ctx, "172.16.2.5");
+	duk_push_current_function(ctx);
+	duk_get_prop_string(ctx, -1, "fqdn");
 	return(1);
 }
 
