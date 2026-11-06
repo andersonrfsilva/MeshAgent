@@ -186,7 +186,7 @@ function childContainer()
             parms += ('/RU ' + options.user + ' ');
             parms += ('/TR "\\"' + process.execPath + '\\" -b64exec ' + script + '"');
 
-            var child = require('child_process').execFile(process.env['windir'] + '\\system32\\cmd.exe', [parms]);
+            var child = require('child_process').execFile(process.env['windir'] + '\\system32\\cmd.exe', [parms], { windowsRawCommandLine: true });
             child.stderr.on('data', function (c) { });
             child.stdout.on('data', function (c) { });
             child.waitExit();

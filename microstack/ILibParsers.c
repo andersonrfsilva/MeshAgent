@@ -2354,12 +2354,12 @@ int ILibChain_WindowsSelect(void *chain, fd_set *readset, fd_set *writeset, fd_s
 	}
 	return(slct);
 }
-void ILibChain_SetupWindowsWaitObject(HANDLE* waitList, int *waitListCount, struct timeval *tv, DWORD *timeout, fd_set *readset, fd_set *writeset, fd_set *errorset, ILibLinkedList handleList, HANDLE **onlyHandles)
+void ILibChain_SetupWindowsWaitObject(void *chain, HANDLE* waitList, int *waitListCount, struct timeval *tv, DWORD *timeout, fd_set *readset, fd_set *writeset, fd_set *errorset, ILibLinkedList handleList, HANDLE **onlyHandles)
 {
-	HANDLE selectHandles[FD_SETSIZE];
+	HANDLE selectHandles[3 * FD_SETSIZE];
 	memset(selectHandles, 0, sizeof(selectHandles));
 
-	if (readset->fd_count == 0 && writeset->fd_count == 0 && ILibLinkedList_GetNode_Head(handleList) == NULL)
+	if (readset->fd_count == 0 && writeset->fd_count == 0 && errorset->fd_count == 0 && ILibLinkedList_GetNode_Head(handleList) == NULL)
 	{
 		*waitListCount = 0;
 		*timeout = tv->tv_sec * 1000;
@@ -2372,6 +2372,7 @@ void ILibChain_SetupWindowsWaitObject(HANDLE* waitList, int *waitListCount, stru
 	int i;
 	int x = 0;
 	long flags;
+	int socketOverflow = 0;
 	for (i = 0; i < (int)readset->fd_count; ++i)
 	{
 		selectHandles[x++] = (HANDLE)readset->fd_array[i];
@@ -2389,6 +2390,11 @@ void ILibChain_SetupWindowsWaitObject(HANDLE* waitList, int *waitListCount, stru
 		{
 			selectHandles[x++] = (HANDLE)errorset->fd_array[i];
 		}
+	}
+	if (x > FD_SETSIZE || x > MAXIMUM_WAIT_OBJECTS)
+	{
+		socketOverflow = 1;
+		x = FD_SETSIZE < MAXIMUM_WAIT_OBJECTS ? FD_SETSIZE : MAXIMUM_WAIT_OBJECTS;
 	}
 	for (i = 0; i < x; ++i)
 	{
@@ -2431,7 +2437,7 @@ void ILibChain_SetupWindowsWaitObject(HANDLE* waitList, int *waitListCount, stru
 				continue;
 			}
 		}
-		if (i + 1 < FD_SETSIZE)
+		if (x < FD_SETSIZE && x < MAXIMUM_WAIT_OBJECTS)
 		{
 			i = x++;
 			if (waitList[i] != NULL && waitList[ILibChain_HandleInfoIndex(i)] == NULL)
@@ -2453,11 +2459,39 @@ void ILibChain_SetupWindowsWaitObject(HANDLE* waitList, int *waitListCount, stru
 				}
 			}
 		}
+		else
+		{
+			HANDLE failedHandle = (HANDLE)ILibLinkedList_GetDataFromNode(node);
+			ILibChain_WaitHandleInfo *info = (ILibChain_WaitHandleInfo*)ILibMemory_Extra(node);
+			ILibChain_WaitHandleHandler handler = info->handler;
+			void *user = info->user;
+			ILIBLOGMESSAGEX2(LOGEX_OVERLAPPED_IO, "Wait capacity exhausted: %p (%s)", failedHandle, info->metaData);
+			ILibLinkedList_Remove(node);
+			// Callbacks can close other handles, so discard the assembled snapshot before dispatch.
+			for (i = 0; i < x; ++i)
+			{
+				if (waitList[ILibChain_HandleInfoIndex(i)] != NULL)
+				{
+					waitList[i] = NULL;
+					waitList[ILibChain_HandleInfoIndex(i)] = NULL;
+				}
+			}
+			if (handler != NULL) { handler(chain, failedHandle, ILibWaitHandle_ErrorStatus_IO_ERROR, user); }
+			*waitListCount = 0;
+			*timeout = 0;
+			FD_ZERO(readset);
+			FD_ZERO(writeset);
+			FD_ZERO(errorset);
+			ILibForceUnBlockChain(chain);
+			return;
+		}
 		node = ILibLinkedList_GetNextNode(node);
 	}
 	expirationTime.tv_sec -= currentTime.tv_sec; if (expirationTime.tv_sec < 0) { expirationTime.tv_sec = 0; }
 	expirationTime.tv_usec -= currentTime.tv_usec; if (expirationTime.tv_usec < 0) { expirationTime.tv_usec = 0; }
 	*timeout = (DWORD)((expirationTime.tv_sec * 1000) + (expirationTime.tv_usec * 0.001));
+	// select() still checks every socket; bound the poll when sockets alone consume all wait slots.
+	if (socketOverflow && *timeout > 1) { *timeout = 1; }
 	*waitListCount = x;
 }
 #endif
@@ -2598,7 +2632,7 @@ ILibExportMethod ILibChain_Continue_Result ILibChain_Continue(void *Chain, ILibC
 		int x = 0;
 		chain->currentWaitTimeout = 0;
 
-		ILibChain_SetupWindowsWaitObject(chain->WaitHandles, &x, &tv, &(chain->currentWaitTimeout), &readset, &writeset, &errorset, chain->auxSelectHandles, handles);
+		ILibChain_SetupWindowsWaitObject(chain, chain->WaitHandles, &x, &tv, &(chain->currentWaitTimeout), &readset, &writeset, &errorset, chain->auxSelectHandles, handles);
 		if (x == 0 && (maxTimeout < 0 && chain->currentWaitTimeout == UPNP_MAX_WAIT))
 		{
 			root->continuationState = ILibChain_ContinuationState_END_CONTINUE;
@@ -3721,73 +3755,105 @@ char *ILibChain_MetaData(char *file, int number)
 	return(ret);
 }
 #ifdef WIN32
-BOOL ILibChain_WriteEx_Sink(void *chain, HANDLE h, ILibWaitHandle_ErrorStatus status, void *user);
-BOOL ILibChain_WriteEx_Sink2(void *chain, HANDLE h, ILibWaitHandle_ErrorStatus status, DWORD bytesWritten, void *user)
+void ILibChain_CancelOverlapped(HANDLE h, OVERLAPPED *p)
 {
-	return(ILibChain_WriteEx_Sink(chain, h, status, user));
+	DWORD transferred;
+	if (h == NULL || h == INVALID_HANDLE_VALUE || p == NULL || p->hEvent == NULL) { return; }
+	CancelIoEx(h, p);
+	// ERROR_NOT_FOUND can race completion; always drain the kernel before releasing storage.
+	GetOverlappedResult(h, p, &transferred, TRUE);
+}
+static DWORD ILibChain_WriteSize(DWORD requested)
+{
+#ifdef ILIB_PROCESSPIPE_TESTING
+	char value[32];
+	DWORD length = GetEnvironmentVariableA("ILIB_PROCESSPIPE_WRITE_CHUNK", value, sizeof(value));
+	if (length > 0 && length < sizeof(value))
+	{
+		unsigned long chunk = strtoul(value, NULL, 10);
+		if (chunk > 0 && chunk < requested) { return((DWORD)chunk); }
+	}
+#endif
+	return(requested);
+}
+static void ILibChain_DetachCompletedWait(void *chain, HANDLE h, void *user)
+{
+	ILibBaseChain *base = (ILibBaseChain*)chain;
+	if (base->currentHandle == h && base->currentInfo != NULL && base->currentInfo->user == user)
+	{
+		void *node = base->currentInfo->node;
+		base->currentHandle = NULL;
+		base->currentInfo = NULL;
+		ILibLinkedList_Remove(node);
+	}
 }
 BOOL ILibChain_WriteEx_Sink(void *chain, HANDLE h, ILibWaitHandle_ErrorStatus status, void *user)
 {
 	ILibChain_WriteEx_data *data = (ILibChain_WriteEx_data*)user;
 	DWORD bytesWritten = 0;
-
-	if (GetOverlappedResult(data->fileHandle, data->p, &bytesWritten, FALSE) && bytesWritten > 0)
+	DWORD error = ERROR_SUCCESS;
+	if (status != ILibWaitHandle_ErrorStatus_NONE)
 	{
-		data->bytesLeft -= (int)bytesWritten;
-		data->totalWritten += (int)bytesWritten;
-		data->buffer = data->buffer + bytesWritten;
-		if (data->bytesLeft == 0)
-		{
-			// Done Writing
-			if (data->handler != NULL) { data->handler(chain, data->fileHandle, ILibWaitHandle_ErrorStatus_NONE, data->totalWritten, data->user); }
-			ILibMemory_Free(data->metadata);
-			ILibMemory_Free(data);
-			return(FALSE);
-		}
-		else
-		{
-			// More Data to write
-			BOOL ret = FALSE;
-			switch (ILibChain_WriteEx2(chain, h, data->p, data->buffer, data->bytesLeft, ILibChain_WriteEx_Sink2, data, data->metadata))
-			{
-				case ILibTransport_DoneState_COMPLETE:
-					data->totalWritten += data->bytesLeft;
-					data->bytesLeft = 0;
-					if (data->handler != NULL) { data->handler(chain, data->fileHandle, ILibWaitHandle_ErrorStatus_NONE, data->totalWritten, data->user); }
-					ILibMemory_Free(data->metadata);
-					ILibMemory_Free(data);
-					ret = FALSE;
-					break;
-				case ILibTransport_DoneState_INCOMPLETE:
-					ret = TRUE;
-					ILibMemory_Free(data);
-				case ILibTransport_DoneState_ERROR:
-					if (data->handler != NULL) { data->handler(chain, data->fileHandle, ILibWaitHandle_ErrorStatus_IO_ERROR, 0, data->user); }
-					ILibMemory_Free(data->metadata);
-					ILibMemory_Free(data);
-					ret = FALSE;
-					break;
-			}
-			return(ret);
-		}
+		ILibChain_CancelOverlapped(data->fileHandle, data->p);
 	}
 	else
 	{
-		if (GetLastError() == ERROR_IO_PENDING)
+		for (;;)
 		{
-			// Still pending, so wait for another callback
+			BOOL completed = GetOverlappedResult(data->fileHandle, data->p, &bytesWritten, FALSE);
+			if (!completed)
+			{
+				error = GetLastError();
+				if (error == ERROR_IO_PENDING || error == ERROR_IO_INCOMPLETE) { return(TRUE); }
+				break;
+			}
+			if (bytesWritten == 0 || bytesWritten > (DWORD)data->bytesLeft) { break; }
+			data->bytesLeft -= bytesWritten;
+			data->totalWritten += bytesWritten;
+			data->buffer += bytesWritten;
+			if (data->bytesLeft == 0)
+			{
+				data->p->Offset = data->initialOffset.LowPart;
+				data->p->OffsetHigh = data->initialOffset.HighPart;
+				ILibChain_DetachCompletedWait(chain, h, data);
+				if (data->handler != NULL) { data->handler(chain, data->fileHandle, ILibWaitHandle_ErrorStatus_NONE, data->totalWritten, data->user); }
+				ILibMemory_Free(data);
+				return(FALSE);
+			}
+			// Keep the same continuation and buffer alive across partial-write repending.
+			ULARGE_INTEGER offset;
+			offset.QuadPart = data->initialOffset.QuadPart + data->totalWritten;
+			data->p->Offset = offset.LowPart;
+			data->p->OffsetHigh = offset.HighPart;
+			ResetEvent(data->p->hEvent);
+			if (!WriteFile(data->fileHandle, data->buffer, ILibChain_WriteSize(data->bytesLeft), NULL, data->p))
+			{
+				error = GetLastError();
+				if (error == ERROR_IO_PENDING)
+				{
+#ifdef ILIB_PROCESSPIPE_TESTING
+					fprintf(stderr, "ILIB_PROCESSPIPE_TEST: WRITE_REPEND pending\n");
+#endif
+					return(TRUE);
+				}
+				break;
+			}
+			SetEvent(data->p->hEvent);
+#ifdef ILIB_PROCESSPIPE_TESTING
+			fprintf(stderr, "ILIB_PROCESSPIPE_TEST: WRITE_REPEND completed\n");
+#endif
 			return(TRUE);
 		}
-		else
-		{
-			// ERROR
-			if (data->handler != NULL) { data->handler(chain, data->fileHandle, ILibWaitHandle_ErrorStatus_IO_ERROR, 0, data->user); }
-			ILibMemory_Free(data->metadata);
-			ILibMemory_Free(data);
-			return(FALSE);
-		}
-
 	}
+	data->p->Offset = data->initialOffset.LowPart;
+	data->p->OffsetHigh = data->initialOffset.HighPart;
+	ILibChain_DetachCompletedWait(chain, h, data);
+	if (status != ILibWaitHandle_ErrorStatus_REMOVED && data->handler != NULL)
+	{
+		data->handler(chain, data->fileHandle, ILibWaitHandle_ErrorStatus_IO_ERROR, 0, data->user);
+	}
+	ILibMemory_Free(data);
+	return(FALSE);
 }
 BOOL ILibChain_ReadEx_Sink(void *chain, HANDLE h, ILibWaitHandle_ErrorStatus status, void *user)
 {
@@ -3798,21 +3864,33 @@ BOOL ILibChain_ReadEx_Sink(void *chain, HANDLE h, ILibWaitHandle_ErrorStatus sta
 
 	if (status == ILibWaitHandle_ErrorStatus_REMOVED)
 	{
+		ILibChain_CancelOverlapped(data->fileHandle, data->p);
 		ILIBLOGMESSAGEX2(LOGEX_OVERLAPPED_IO, "ILibChain_ReadEx_Sink(%p) [REMOVED]", h);
 		ILibMemory_Free(data);
 		return(FALSE);
 	}
 
-	if (GetOverlappedResult(data->fileHandle, data->p, &bytesRead, FALSE) && bytesRead > 0)
+	if (status != ILibWaitHandle_ErrorStatus_NONE)
+	{
+		ILibChain_CancelOverlapped(data->fileHandle, data->p);
+		ILibChain_DetachCompletedWait(chain, h, data);
+		if (data->handler != NULL) { data->handler(chain, data->fileHandle, ILibWaitHandle_ErrorStatus_IO_ERROR, data->buffer, 0, data->user); }
+		ILibMemory_Free(data);
+		return(FALSE);
+	}
+	BOOL completed = GetOverlappedResult(data->fileHandle, data->p, &bytesRead, FALSE);
+	err = completed ? ERROR_SUCCESS : GetLastError();
+	if (completed && bytesRead > 0)
 	{
 		ILIBLOGMESSAGEX2(LOGEX_OVERLAPPED_IO, "ILibChain_ReadEx_Sink(%p) [bytesRead: %lu]", h, bytesRead);
+		ILibChain_DetachCompletedWait(chain, h, data);
 		if (data->handler != NULL) { data->handler(chain, data->fileHandle, ILibWaitHandle_ErrorStatus_NONE, data->buffer, bytesRead, data->user); }
 		ILibMemory_Free(data);
 		return(FALSE);
 	}
 	else
 	{
-		if ((err=GetLastError()) == ERROR_IO_PENDING)
+		if (err == ERROR_IO_PENDING || err == ERROR_IO_INCOMPLETE)
 		{
 			ILIBLOGMESSAGEX2(LOGEX_OVERLAPPED_IO, "ILibChain_ReadEx_Sink(%p) [PENDING]", h);
 			// Still pending, so wait for another callback
@@ -3822,6 +3900,7 @@ BOOL ILibChain_ReadEx_Sink(void *chain, HANDLE h, ILibWaitHandle_ErrorStatus sta
 		{
 			// ERROR
 			ILIBLOGMESSAGEX2(LOGEX_OVERLAPPED_IO, "ILibChain_ReadEx_Sink(%p) [ERROR]", h);
+			ILibChain_DetachCompletedWait(chain, h, data);
 			if (data->handler != NULL) { data->handler(chain, data->fileHandle, ILibWaitHandle_ErrorStatus_IO_ERROR, data->buffer, 0, data->user); }
 			ILibMemory_Free(data);
 			return(FALSE);
@@ -3830,108 +3909,51 @@ BOOL ILibChain_ReadEx_Sink(void *chain, HANDLE h, ILibWaitHandle_ErrorStatus sta
 }
 ILibTransport_DoneState ILibChain_WriteEx2(void *chain, HANDLE h, OVERLAPPED *p, char *buffer, DWORD bufferLen, ILibChain_WriteEx_Handler handler, void *user, char *metadata)
 {
-	int e = 0;
-	if (bufferLen > UINT32_MAX) { return(ILibTransport_DoneState_ERROR); }
-
-	if (!WriteFile(h, buffer, (DWORD)bufferLen, NULL, p))
-	{
-		if ((e = GetLastError()) == ERROR_IO_PENDING)
-		{
-			// Completing Asynchronously
-			ILibChain_WriteEx_data *state = (ILibChain_WriteEx_data*)ILibMemory_SmartAllocate(sizeof(ILibChain_WriteEx_data));
-			state->buffer = buffer;
-			state->bytesLeft = (DWORD)bufferLen;
-			state->totalWritten = 0;
-			state->p = p;
-			state->handler = handler;
-			state->fileHandle = h;
-			state->user = user;
-			state->metadata = metadata;
-			ILibChain_AddWaitHandleEx(chain, p->hEvent, -1, ILibChain_WriteEx_Sink, state, metadata);
-			return(ILibTransport_DoneState_INCOMPLETE);
-		}
-		else
-		{
-			// IO Error
-			return(ILibTransport_DoneState_ERROR);
-		}
-	}
-	else
-	{
-		// Write Completed 
-		return(ILibTransport_DoneState_COMPLETE);
-	}
+	DWORD bytesWritten = 0;
+	ResetEvent(p->hEvent);
+	BOOL completed = WriteFile(h, buffer, ILibChain_WriteSize(bufferLen), &bytesWritten, p);
+	DWORD error = completed ? ERROR_SUCCESS : GetLastError();
+	if (!completed && error != ERROR_IO_PENDING) { return(ILibTransport_DoneState_ERROR); }
+	if (completed && bytesWritten == bufferLen) { return(ILibTransport_DoneState_COMPLETE); }
+	if (completed && (bytesWritten == 0 || bytesWritten > bufferLen)) { return(ILibTransport_DoneState_ERROR); }
+	ILibChain_WriteEx_data *state = (ILibChain_WriteEx_data*)ILibMemory_SmartAllocate(sizeof(ILibChain_WriteEx_data));
+	state->buffer = buffer;
+	state->bytesLeft = bufferLen;
+	state->totalWritten = 0;
+	state->p = p;
+	state->initialOffset.LowPart = p->Offset;
+	state->initialOffset.HighPart = p->OffsetHigh;
+	state->handler = handler;
+	state->fileHandle = h;
+	state->user = user;
+	if (completed) { SetEvent(p->hEvent); }
+	ILibChain_AddWaitHandleEx(chain, p->hEvent, -1, ILibChain_WriteEx_Sink, state, metadata);
+	return(ILibTransport_DoneState_INCOMPLETE);
 }
 
-void ILibChain_ReadEx2_UnwindHandler(void *chain, void *user)
-{
-	ILibChain_ReadEx_data *state = (ILibChain_ReadEx_data*)user;
-	ILIBLOGMESSAGEX2(LOGEX_OVERLAPPED_IO, " + ILibChain_ReadEx2_UnwindHandler(%p)", state->reserved);
-
-	if (state->handler(chain, state->fileHandle, ILibWaitHandle_ErrorStatus_NONE, state->buffer, (int)(uintptr_t)state->p, state->user) == FALSE)
-	{
-		ILIBLOGMESSAGEX2(LOGEX_OVERLAPPED_IO, "   -> ILibChain_ReadEx2_UnwindHandler() [Try Remove: %p]", state->reserved);
-
-		// Need to remove HANDLE from list
-		void *node = ILibLinkedList_GetNode_Search(((ILibBaseChain*)chain)->auxSelectHandles, NULL, state->reserved);
-		if (node != NULL)
-		{
-			ILIBLOGMESSAGEX2(LOGEX_OVERLAPPED_IO, "   -> Removing Handle [%p]", state->reserved);
-			ILibChain_WaitHandleInfo *info = (ILibChain_WaitHandleInfo*)ILibMemory_Extra(node);
-			ILibChain_ReadEx_data *data = (ILibChain_ReadEx_data*)info->user;
-			ILibMemory_Free(data);
-			ILibLinkedList_Remove(node);
-		}
-	}
-	free(state);
-	ILIBLOGMESSAGEX2(LOGEX_OVERLAPPED_IO, "   -> ILibChain_ReadEx2_UnwindHandler() [END]");
-}
 void ILibChain_ReadEx2(void *chain, HANDLE h, OVERLAPPED *p, char *buffer, DWORD bufferLen, ILibChain_ReadEx_Handler handler, void *user, char *metadata)
 {
 	DWORD bytesRead = 0;
-	int e = 0;
-	if (!ReadFile(h, buffer, bufferLen, &bytesRead, p))
+	ResetEvent(p->hEvent);
+	BOOL completed = ReadFile(h, buffer, bufferLen, &bytesRead, p);
+	DWORD error = completed ? ERROR_SUCCESS : GetLastError();
+	if (!completed && error != ERROR_IO_PENDING)
 	{
-		if ((e = GetLastError()) == ERROR_IO_PENDING)
-		{
-			ILibChain_ReadEx_data *state = (ILibChain_ReadEx_data*)ILibMemory_SmartAllocate(sizeof(ILibChain_ReadEx_data));
-			state->buffer = buffer;
-			state->p = p;
-			state->handler = handler;
-			state->fileHandle = h;
-			state->user = user;
-			char *m = ILibMemory_SmartAllocate(10 + strnlen_s(metadata, 1024));
-			sprintf_s(m, ILibMemory_Size(m), "%s [READ]", metadata == NULL ? "" : metadata);
-			ILibChain_AddWaitHandleEx(chain, p->hEvent, -1, ILibChain_ReadEx_Sink, state, m);
-			ILibMemory_Free(m);
-		}
-		else
-		{
-			if (handler != NULL) { handler(chain, h, ILibWaitHandle_ErrorStatus_IO_ERROR, buffer, 0, user); }
-		}
+		if (handler != NULL) { handler(chain, h, ILibWaitHandle_ErrorStatus_IO_ERROR, buffer, 0, user); }
+		return;
 	}
-	else
-	{
-		if (bytesRead > 0)
-		{
-			if (handler != NULL)
-			{
-				ILibChain_ReadEx_data *state;
-				ILibMemory_AllocateRaw(state, sizeof(ILibChain_ReadEx_data));
-				state->buffer = buffer;
-				state->handler = handler;
-				state->fileHandle = h;
-				state->user = user;
-				state->p = (void*)(uintptr_t)bytesRead;
-				state->reserved = p != NULL ? p->hEvent : NULL;
-				ILibChain_RunOnMicrostackThreadEx2(chain, ILibChain_ReadEx2_UnwindHandler, state, 1);
-			}			
-		}
-		else
-		{
-			if (handler != NULL) { handler(chain, h, ILibWaitHandle_ErrorStatus_IO_ERROR, buffer, 0, user); }
-		}
-	}
+	ILibChain_ReadEx_data *state = (ILibChain_ReadEx_data*)ILibMemory_SmartAllocate(sizeof(ILibChain_ReadEx_data));
+	state->buffer = buffer;
+	state->p = p;
+	state->handler = handler;
+	state->fileHandle = h;
+	state->user = user;
+	char *m = ILibMemory_SmartAllocate(10 + (metadata == NULL ? 0 : strnlen_s(metadata, 1024)));
+	sprintf_s(m, ILibMemory_Size(m), "%s [READ]", metadata == NULL ? "" : metadata);
+	// Even immediate completion uses the removable wait, not a queued callback borrowing GC storage.
+	if (completed) { SetEvent(p->hEvent); }
+	ILibChain_AddWaitHandleEx(chain, p->hEvent, -1, ILibChain_ReadEx_Sink, state, m);
+	ILibMemory_Free(m);
 }
 
 
@@ -3972,8 +3994,10 @@ void* ILibChain_ReadAndSaveStateEx(void *chain, HANDLE h, OVERLAPPED *p, char *b
 	int metaDataLen = (int)(metadata == NULL ? 0 : strnlen_s(metadata, 1024));
 	ILibChain_WaitHandleInfo *ret = (ILibChain_WaitHandleInfo*)ILibMemory_SmartAllocate(8 + metaDataLen + sizeof(ILibChain_WaitHandleInfo));
 	ILibChain_ReadEx_data *state = (ILibChain_ReadEx_data*)ILibMemory_SmartAllocate(sizeof(ILibChain_ReadEx_data));
+	ResetEvent(p->hEvent);
 	BOOL r = ReadFile(h, buffer, bufferLen, NULL, p);
-	int e = GetLastError();
+	DWORD error = r ? ERROR_SUCCESS : GetLastError();
+	if (r || error != ERROR_IO_PENDING) { SetEvent(p->hEvent); }
 
 	state->buffer = buffer;
 	state->p = p;
@@ -4044,14 +4068,21 @@ void ILibChain_AddWaitHandleEx(void *chain, HANDLE h, int msTIMEOUT, ILibChain_W
 {
 	if (!ILibIsRunningOnChainThread(chain))
 	{
-		void **tmp = ILibMemory_SmartAllocate(6 * sizeof(void*));
+		size_t metadataLen = metadata == NULL ? 0 : strnlen_s(metadata, 1024);
+		void **tmp = ILibMemory_SmartAllocate(6 * sizeof(void*) + metadataLen + 1);
 		tmp[0] = chain;
 		tmp[1] = h;
 		tmp[2] = (void*)(uintptr_t)msTIMEOUT;
 		tmp[3] = handler;
 		tmp[4] = user;
-		tmp[5] = metadata;
-		QueueUserAPC((PAPCFUNC)ILibChain_AddWaitHandle_apc, ILibChain_GetMicrostackThreadHandle(chain), (ULONG_PTR)tmp);
+		tmp[5] = (char*)(tmp + 6);
+		if (metadataLen != 0) { memcpy(tmp[5], metadata, metadataLen); }
+		((char*)tmp[5])[metadataLen] = 0;
+		if (QueueUserAPC((PAPCFUNC)ILibChain_AddWaitHandle_apc, ILibChain_GetMicrostackThreadHandle(chain), (ULONG_PTR)tmp) == 0)
+		{
+			ILibMemory_Free(tmp);
+			if (handler != NULL) { handler(chain, h, ILibWaitHandle_ErrorStatus_IO_ERROR, user); }
+		}
 		return;
 	}
 
@@ -4101,7 +4132,14 @@ void __stdcall ILibChain_RemoveWaitHandle_APC(ULONG_PTR u)
 			chain->currentHandle = NULL; chain->currentInfo = NULL; 
 		}
 		ILibChain_WaitHandleInfo *info = (ILibChain_WaitHandleInfo*)ILibMemory_Extra(node);
-		if (clean != 0) { ILibMemory_Free(info->user); }
+		if (clean != 0 && info->user != NULL)
+		{
+			if (info->handler == ILibChain_ReadEx_Sink || info->handler == ILibChain_WriteEx_Sink)
+			{
+				info->handler(chain, h, ILibWaitHandle_ErrorStatus_REMOVED, info->user);
+			}
+			else { ILibMemory_Free(info->user); }
+		}
 		ILibLinkedList_Remove(node);
 		chain->UnblockFlag = 1;
 	}
@@ -4317,7 +4355,7 @@ ILibExportMethod void ILibStartChain(void *Chain)
 		int x = 0;
 		chain->currentWaitTimeout = 0;
 
-		ILibChain_SetupWindowsWaitObject(chain->WaitHandles, &x, &tv, &(chain->currentWaitTimeout), &readset, &writeset, &errorset, chain->auxSelectHandles, NULL);
+		ILibChain_SetupWindowsWaitObject(chain, chain->WaitHandles, &x, &tv, &(chain->currentWaitTimeout), &readset, &writeset, &errorset, chain->auxSelectHandles, NULL);
 		chain->lastDescriptorCount = x;
 		slct = ILibChain_WindowsSelect(chain, &readset, &writeset, &errorset, chain->WaitHandles, x, chain->currentWaitTimeout);
 #else

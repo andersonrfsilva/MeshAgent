@@ -28,7 +28,7 @@ function task()
     {
         this.getTaskXml = function getTaskXml(name)
         {
-            var child = require('child_process').execFile(process.env['windir'] + '\\system32\\schtasks.exe', ['schtasks', '/QUERY', '/TN "' + name+'"', '/XML']);
+            var child = require('child_process').execFile(process.env['windir'] + '\\system32\\schtasks.exe', ['schtasks', '/QUERY', '/TN', name, '/XML']);
             child.stdout.str = ''; child.stdout.on('data', function (c) { this.str += c.toString(); });
             child.stderr.str = ''; child.stderr.on('data', function (c) { this.str += c.toString(); });
             child.waitExit();
@@ -39,7 +39,7 @@ function task()
         {
             if (!xml)
             {
-                var child = require('child_process').execFile(process.env['windir'] + '\\system32\\schtasks.exe', ['schtasks', '/QUERY', '/TN "' + name + '"', '/XML']);
+                var child = require('child_process').execFile(process.env['windir'] + '\\system32\\schtasks.exe', ['schtasks', '/QUERY', '/TN', name, '/XML']);
                 child.stdout.str = ''; child.stdout.on('data', function (c) { this.str += c.toString(); });
                 child.stderr.str = ''; child.stderr.on('data', function (c) { this.str += c.toString(); });
                 child.waitExit();
@@ -54,7 +54,7 @@ function task()
         {
             if (!xml)
             {
-                var child = require('child_process').execFile(process.env['windir'] + '\\system32\\schtasks.exe', ['schtasks', '/QUERY', '/TN "' + name + '"', '/XML']);
+                var child = require('child_process').execFile(process.env['windir'] + '\\system32\\schtasks.exe', ['schtasks', '/QUERY', '/TN', name, '/XML']);
                 child.stdout.str = ''; child.stdout.on('data', function (c) { this.str += c.toString(); });
                 child.stderr.str = ''; child.stderr.on('data', function (c) { this.str += c.toString(); });
                 child.waitExit();
@@ -121,7 +121,7 @@ function task()
         Object.defineProperty(this, "advancedSupport", {
             value: (function ()
             {
-                var child = require('child_process').execFile(process.env['windir'] + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['/C "Get-Module -ListAvailable -Name ScheduledTasks"']);
+                var child = require('child_process').execFile(process.env['windir'] + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['powershell', '-Command', 'Get-Module -ListAvailable -Name ScheduledTasks']);
                 child.stdout.str = ''; child.stdout.on('data', function (c) { this.str += c.toString(); });
                 child.stderr.str = ''; child.stderr.on('data', function (c) { this.str += c.toString(); });
                 child.waitExit();
@@ -139,7 +139,7 @@ function task()
             switch(process.platform)
             {
                 case 'win32':
-                    var parms = ['schtasks', '/Create', '/RU SYSTEM'];
+                    var parms = ['schtasks', '/Create', '/RU', 'SYSTEM'];
                     for (var ftype in options)
                     {
                         switch(ftype.toUpperCase())
@@ -149,23 +149,23 @@ function task()
                             case 'DAILY':
                             case 'WEEKLY':
                             case 'MONTHLY':
-                                parms.push('/SC ' + ftype.toUpperCase());
-                                parms.push('/MO ' + options[ftype]);
+                                parms.push('/SC', ftype.toUpperCase());
+                                parms.push('/MO', String(options[ftype]));
                                 break;
                             case 'DAY':
-                                parms.push('/D ' + options[ftype]);
+                                parms.push('/D', String(options[ftype]));
                                 break;
                             case 'MONTH':
-                                parms.push('/M ' + options[ftype]);
+                                parms.push('/M', String(options[ftype]));
                                 break;
                             case 'TIME':
-                                parms.push('/ST ' + options[ftype]);
+                                parms.push('/ST', String(options[ftype]));
                                 break;
                             case 'NAME':
-                                parms.push('/TN "' + options[ftype].split('/').join('\\') + '"');
+                                parms.push('/TN', options[ftype].split('/').join('\\'));
                                 break;
                             case 'SERVICE':
-                                parms.push('/TR "net start ' + options[ftype] + '"');
+                                parms.push('/TR', 'net start ' + options[ftype]);
                                 break;
                         }
                     }
@@ -465,7 +465,7 @@ function task()
         switch (process.platform)
         {
             case 'win32':
-                ret.child = require('child_process').execFile(process.env['windir'] + '\\system32\\schtasks.exe', ['schtasks', '/Delete', '/TN "' + name.split('/').join('\\') + '"', '/F']);
+                ret.child = require('child_process').execFile(process.env['windir'] + '\\system32\\schtasks.exe', ['schtasks', '/Delete', '/TN', name.split('/').join('\\'), '/F']);
                 ret.child.stdout.str = '';
                 ret.child.stdout.on('data', function (chunk) { this.str += chunk.toString(); });
                 ret.child.stderr.on('data', function (chunk) { });

@@ -545,7 +545,7 @@ function uninstallService2(params, msh)
                 var levelUp = dataFolder.split('\\');
                 levelUp.pop();
                 levelUp = levelUp.join('\\');
-                var child = require('child_process').execFile(process.env['windir'] + '\\system32\\cmd.exe', ['/C del "' + dataFolder + '\\' + appPrefix + '.*" && rmdir "' + dataFolder + '" && rmdir "' + levelUp + '"']);
+                var child = require('child_process').execFile(process.env['windir'] + '\\system32\\cmd.exe', ['/C del "' + dataFolder + '\\' + appPrefix + '.*" && rmdir "' + dataFolder + '" && rmdir "' + levelUp + '"'], { windowsRawCommandLine: true });
                 child.stdout.on('data', function (c) { });
                 child.stderr.on('data', function (c) { });
                 child.waitExit();
