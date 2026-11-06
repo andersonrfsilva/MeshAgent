@@ -562,15 +562,23 @@ void ILibWebServer_OnDisconnect(void *AsyncServerSocketModule, void *ConnectionT
 int ILibWebServer_ProcessWebSocketData(struct ILibWebServer_Session *ws, char* buffer, int offset, int length)
 {
 	int x;
-	int i = offset + 2;
+	int i;
 	int plen;
+	size_t available;
 	unsigned short hdr;
 	char* maskingKey = NULL;
 	int FIN;
 	unsigned char OPCODE;
 	int tempBegin = 0;
 
-	if (length < 2) { return(offset); } // We need at least 2 bytes to read enough of the headers to know how long the frame is
+	if (offset < 0 || offset > length)
+	{
+		ILibWebServer_DisconnectSession(ws);
+		return(length);
+	}
+	available = (size_t)length - (size_t)offset;
+	if (available < 2) { return(offset); } // We need at least 2 bytes to read enough of the headers to know how long the frame is
+	i = offset + 2;
 
 	hdr = ntohs(ILibUnaligned_Read16(buffer + offset));
 	FIN = (hdr & WEBSOCKET_FIN) != 0;
@@ -579,37 +587,40 @@ int ILibWebServer_ProcessWebSocketData(struct ILibWebServer_Session *ws, char* b
 	plen = (unsigned char)(hdr & WEBSOCKET_PLEN);
 	if (plen == 126)
 	{
-		if (length < 4) { return(offset); } // We need at least 4 bytes to read enough of the headers
+		if (available < 4) { return(offset); } // We need at least 4 bytes to read enough of the headers
 		plen = (unsigned short)ntohs(ILibUnaligned_Read16(buffer + offset + 2));
 		i += 2;
 	}
 	else if (plen == 127)
 	{
-		if (length < 10) 
+		if (available < 10)
 		{ 
 			return(offset); // We need at least 10 bytes to read enough of the headers
 		} 
 		else
 		{
 			unsigned long long v = ILibNTOHLL(ILibUnaligned_Read64(buffer + offset + 2));
-			if(v > 0x7FFFFFFFUL)
+			if (v > 64ULL * 1024ULL * 1024ULL)
 			{
-				// this value is too big to store in a 32 bit signed variable, so disconnect the websocket.
+				// Frame is larger than the 64 MiB hard limit, so disconnect the websocket.
 				ILibWebServer_DisconnectSession(ws);
 				return(length);
 			}
 			else
 			{
-				// this value can be represented with a signed 32 bit variable
 				plen = (int)v;
 				i += 8;
 			}
 		}
 	}
 
-	if (length < (i + plen + ((unsigned char)(hdr & WEBSOCKET_MASK) != 0 ? 4 : 0)))
 	{
-		return(offset); // Don't have the entire packet
+		size_t maskBytes = (unsigned char)(hdr & WEBSOCKET_MASK) != 0 ? 4 : 0;
+		size_t remaining = available - (size_t)(i - offset); // The header bytes were verified above
+		if (remaining < maskBytes || remaining - maskBytes < (size_t)plen)
+		{
+			return(offset); // Don't have the entire packet
+		}
 	}
 
 	maskingKey = ((unsigned char)(hdr & WEBSOCKET_MASK) == 0) ? NULL : (buffer + i);
@@ -649,36 +660,79 @@ int ILibWebServer_ProcessWebSocketData(struct ILibWebServer_Session *ws, char* b
 			}
 			else
 			{
-				if (ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentIndex + plen >= ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBufferSize)
-				{
-					// Need to grow the buffer
+				ILibWebServer_Session_SystemData *sd = ILibWebServer_Session_GetSystemData(ws);
+				size_t hardLimit = 64U * 1024U * 1024U;
+				size_t configuredMax = (size_t)sd->WebSocketFragmentMaxBufferSize;
+				size_t maxBuf = configuredMax < hardLimit ? configuredMax : hardLimit;
+				size_t cap = sd->WebSocketFragmentBufferSize > 0 ? (size_t)sd->WebSocketFragmentBufferSize : 0;
+				size_t required;
 
-					if (ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBufferSize == ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentMaxBufferSize)
+				if (sd->WebSocketFragmentIndex < 0 || (size_t)sd->WebSocketFragmentIndex > hardLimit)
+				{
+					ILibWebServer_DisconnectSession(ws);
+					return(length);
+				}
+				required = (size_t)sd->WebSocketFragmentIndex + (size_t)plen; // Both operands are bounded by the hard limit
+				if (configuredMax > hardLimit && required > hardLimit)
+				{
+					// The assembled message would exceed the hard limit
+					ILibWebServer_DisconnectSession(ws);
+					return(length);
+				}
+
+				if (required > cap)
+				{
+					// Need to grow the buffer, up to the max buffer size the user specified
+					size_t newSize = cap;
+					if (newSize == 0) { newSize = maxBuf < 4096 ? maxBuf : 4096; }
+					while (newSize < required && newSize < maxBuf)
 					{
-						// We are already maxed out, so just send what we have as an unfinished fragment	
-						ILibWebServer_Session_GetSystemData(ws)->WebSocketCouldNotAutoReassemble = 1; // Set this flag, becuase we can't reassemble, so our FIN flag will be different to reflect that					
+						newSize = (newSize > maxBuf / 2) ? maxBuf : (newSize * 2);
+					}
+					if (newSize != cap)
+					{
+						if ((sd->WebSocketFragmentBuffer = (char*)realloc(sd->WebSocketFragmentBuffer, newSize)) == NULL) { ILIBCRITICALEXIT(254); }
+						sd->WebSocketFragmentBufferSize = (int)newSize;
+					}
+
+					if (required > (size_t)sd->WebSocketFragmentBufferSize)
+					{
+						// We are maxed out, so just send what we have as an unfinished fragment
+						sd->WebSocketCouldNotAutoReassemble = 1; // Set this flag, becuase we can't reassemble, so our FIN flag will be different to reflect that
+						if (sd->WebSocketFragmentIndex > 0)
+						{
+							tempBegin = 0;
+							ws->OnReceive(ws, 0, (struct packetheader*)sd->WebSocket_Request, sd->WebSocketFragmentBuffer, &tempBegin, sd->WebSocketFragmentIndex, ILibWebServer_DoneFlag_Partial);
+							sd->WebSocketFragmentIndex = 0; // Reset the index, becuase new data is going to go to the front
+						}
+					}
+				}
+
+				if ((size_t)plen > (size_t)sd->WebSocketFragmentBufferSize)
+				{
+					// This frame by itself is larger than the reassembly buffer, so pass it up directly, without buffering it
+					tempBegin = 0;
+					ws->OnReceive(ws, 0, (struct packetheader*)sd->WebSocket_Request, buffer + i, &tempBegin, plen, FIN == 0 ? ILibWebServer_DoneFlag_Partial : ILibWebServer_DoneFlag_LastPartial);
+					if (FIN != 0)
+					{
+						sd->WebSocketCouldNotAutoReassemble = 0; // Reset (We can try to auto-assemble)
+						sd->WebSocketFragmentIndex = 0; // Reset (We can write to the start of the buffer)
+					}
+				}
+				else
+				{
+					memcpy_s(sd->WebSocketFragmentBuffer + sd->WebSocketFragmentIndex, (size_t)sd->WebSocketFragmentBufferSize - (size_t)sd->WebSocketFragmentIndex, buffer + i, plen);
+					sd->WebSocketFragmentIndex += plen;
+
+					if (FIN != 0)
+					{
 						tempBegin = 0;
-						ws->OnReceive(ws, 0, (struct packetheader*)ILibWebServer_Session_GetSystemData(ws)->WebSocket_Request, ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBuffer, &tempBegin, ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentIndex, ILibWebServer_DoneFlag_Partial);
-						ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentIndex = 0; // Reset the index, becuase new data is going to go to the front
-					}
-					else
-					{
-						// We can grow the buffer
-						ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBufferSize = ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBufferSize * 2;
-						if (ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBufferSize > ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentMaxBufferSize) { ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBufferSize = ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentMaxBufferSize; }
-						if ((ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBuffer = (char*)realloc(ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBuffer, ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBufferSize)) == NULL) { ILIBCRITICALEXIT(254); }
+						ws->OnReceive(ws, 0, (struct packetheader*)sd->WebSocket_Request, sd->WebSocketFragmentBuffer, &tempBegin, sd->WebSocketFragmentIndex, sd->WebSocketCouldNotAutoReassemble == 0 ? ILibWebServer_DoneFlag_NotDone : ILibWebServer_DoneFlag_LastPartial);
+						sd->WebSocketCouldNotAutoReassemble = 0; // Reset (We can try to auto-assemble)
+						sd->WebSocketFragmentIndex = 0; // Reset (We can write to the start of the buffer)
 					}
 				}
 
-				memcpy_s(ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBuffer + ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentIndex, ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBufferSize - ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentIndex, buffer + i, plen);
-				ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentIndex += plen;
-
-				if (FIN != 0)
-				{
-					ws->OnReceive(ws, 0, (struct packetheader*)ILibWebServer_Session_GetSystemData(ws)->WebSocket_Request, ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBuffer, &tempBegin, ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentIndex, ILibWebServer_Session_GetSystemData(ws)->WebSocketCouldNotAutoReassemble == 0 ? ILibWebServer_DoneFlag_NotDone : ILibWebServer_DoneFlag_LastPartial);
-					ILibWebServer_Session_GetSystemData(ws)->WebSocketCouldNotAutoReassemble = 0; // Reset (We can try to auto-assemble)
-					ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentIndex = 0; // Reset (We can write to the start of the buffer)
-				}
 			}
 		}
 	}
@@ -719,6 +773,41 @@ int ILibWebServer_ProcessWebSocketData(struct ILibWebServer_Session *ws, char* b
 
 	return(i + plen);
 }
+
+#ifdef ILIB_NATIVE_TESTS
+// Native test fixtures: build a bare session whose cleanup state is inert (no data object, no socket)
+ILibWebServer_Session* ILibWebServer_NativeTest_CreateSession(ILibWebServer_Session_OnReceive onReceive, int maxBuffer, int initialBufferSize, void *user)
+{
+	ILibWebServer_Session *ws = (ILibWebServer_Session*)calloc(1, sizeof(ILibWebServer_Session) + sizeof(ILibWebServer_Session_SystemData));
+	ILibWebServer_Session_SystemData *sd = ILibWebServer_Session_GetSystemData(ws);
+
+	ws->OnReceive = onReceive;
+	ws->User = user;
+	sd->WebSocketFragmentMaxBufferSize = maxBuffer;
+	sd->WebSocketFragmentBufferSize = initialBufferSize;
+	if (initialBufferSize > 0) { sd->WebSocketFragmentBuffer = (char*)calloc(1, (size_t)initialBufferSize); }
+	return(ws);
+}
+// Forces the reassembly state, as if earlier frames had already been buffered
+void ILibWebServer_NativeTest_SetFragmentState(ILibWebServer_Session *ws, int index, int bufferSize)
+{
+	ILibWebServer_Session_SystemData *sd = ILibWebServer_Session_GetSystemData(ws);
+
+	free(sd->WebSocketFragmentBuffer);
+	sd->WebSocketFragmentBuffer = bufferSize > 0 ? (char*)calloc(1, (size_t)bufferSize) : NULL;
+	sd->WebSocketFragmentBufferSize = bufferSize;
+	sd->WebSocketFragmentIndex = index;
+}
+int ILibWebServer_NativeTest_GetFragmentBufferSize(ILibWebServer_Session *ws)
+{
+	return(ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBufferSize);
+}
+void ILibWebServer_NativeTest_DestroySession(ILibWebServer_Session *ws)
+{
+	free(ILibWebServer_Session_GetSystemData(ws)->WebSocketFragmentBuffer);
+	free(ws);
+}
+#endif
 
 ILibExportMethod void ILibWebServer_WebSocket_Close(struct ILibWebServer_Session *ws)
 {

@@ -25,5 +25,6 @@ extern int failures;
 
 void test_datastore(void);
 void test_digest(void);
+void test_websocket(void);
 
 #endif

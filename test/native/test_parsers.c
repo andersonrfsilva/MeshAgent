@@ -106,6 +106,7 @@ int main(void)
 	test_datastore();
 	test_digest();
 	test_webrtc_parse();
+	test_websocket();
 
 	if (failures != 0) { printf("%d check(s) failed\n", failures); }
 	return failures == 0 ? 0 : 1;
