@@ -17,6 +17,7 @@ limitations under the License.
 #include "linux_kvm.h"
 #include "linux_kvm_wayland.h"
 #include "linux_kvm_drm.h"
+#include "meshcore/KVM/kvm_input_bounds.h"
 #include "meshcore/meshdefines.h"
 #include "microstack/ILibParsers.h"
 #include "microstack/ILibAsyncSocket.h"
@@ -893,14 +894,14 @@ void CheckDesktopSwitch(int checkres)
 
 int kvm_server_inputdata(char* block, int blocklen)
 {
-	unsigned short type, size;
+	unsigned short type;
+	int size;
+
+	// Validate the frame before any side effect or payload read
+	if (!kvm_input_frame(block, blocklen, &type, &size)) { return size; }
+	if (!kvm_input_payload_ok(type, size, block)) { return size; }
 	CheckDesktopSwitch(0);
 
-	// Decode the block header
-	if (blocklen < 4) return 0;
-	type = ntohs(ILibUnaligned_Read16(block));
-	size = ntohs(ILibUnaligned_Read16(block + 2));
-	if (size > blocklen) return 0;
 
 	switch (type)
 	{
@@ -951,10 +952,10 @@ int kvm_server_inputdata(char* block, int blocklen)
 		}
 	case MNG_KVM_REFRESH: // Refresh
 		{
-			kvm_send_resolution();
-
 			int row, col;
 			if (size != 4) break;
+			kvm_send_resolution();
+
 			if (g_tileInfo == NULL) {
 				if ((g_tileInfo = (struct tileInfo_t **) malloc(TILE_HEIGHT_COUNT * sizeof(struct tileInfo_t *))) == NULL) ILIBCRITICALEXIT(254);
 				for (row = 0; row < TILE_HEIGHT_COUNT; row++) {
@@ -989,6 +990,7 @@ int kvm_server_inputdata(char* block, int blocklen)
 	case MNG_KVM_SET_DISPLAY:
 		{
 			unsigned short newval = ntohs(ILibUnaligned_Read16(block + 4));
+			if (!kvm_input_display_ok(g_monitor_count, x11_exports->XScreenCount(eventdisplay), newval)) { break; }
 			if (g_monitor_count > 0)
 			{
 				// XRandR mode: 65535 = all monitors, 1..N = specific physical monitor
@@ -1328,7 +1330,14 @@ void* kvm_server_mainloop_x11(void* parm)
 		{
 
 			//fprintf(logFile, "Reading from master in kvm_mainloopinput\n");
-			cbBytesRead = read(master2slave[0], pchRequest2 + len, 30000 - len);
+			int room = kvm_input_room(pchRequest2, len, (int)sizeof(pchRequest2));
+			if (room <= 0)
+			{
+				// Pending frame cannot complete within the buffer; end this input session.
+				g_shutdown = 1;
+				break;
+			}
+			cbBytesRead = read(master2slave[0], pchRequest2 + len, room);
 			//fprintf(logFile, "Read %d bytes from master in kvm_mainloopinput\n", cbBytesRead);
 			if (cbBytesRead == -1 || cbBytesRead == 0 || g_shutdown)
 			{
@@ -1336,9 +1345,10 @@ void* kvm_server_mainloop_x11(void* parm)
 				break;
 			}
 			len += cbBytesRead;
-			ptr2 = 0;
-			while ((ptr2 = kvm_server_inputdata((char*)pchRequest2 + ptr, cbBytesRead - ptr)) != 0) { ptr += ptr2; }
-			if (ptr == len) { len = 0; ptr = 0; }
+			ptr = 0;
+			while ((ptr2 = kvm_server_inputdata((char*)pchRequest2 + ptr, len - ptr)) != 0) { ptr += ptr2; }
+			len = kvm_input_compact(pchRequest2, len, ptr);
+			ptr = 0;
 		}
 
 		if (cursordisplay == NULL)
@@ -1458,7 +1468,7 @@ void* kvm_server_mainloop_x11(void* parm)
 			ZPixmap, NULL, &shminfo, SCREEN_WIDTH, SCREEN_HEIGHT);
 		shminfo.shmid = shmget(IPC_PRIVATE,
 			image->bytes_per_line * image->height,
-			IPC_CREAT | 0777);
+			IPC_CREAT | 0600);
 		shminfo.shmaddr = image->data = shmat(shminfo.shmid, 0, 0);
 		shminfo.readOnly = False;
 		x11ext_exports->XShmAttach(imagedisplay, &shminfo);
