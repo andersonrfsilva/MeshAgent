@@ -78,6 +78,75 @@ try
 catch (x)
 { }
 
+// Result collection. Automated runs report through exitNow(): print totals, write the --json report, then exit with 1 if any row failed.
+var nativeExit = process.exit;
+var selftestResults;
+var results;
+var jsonPath = null;
+var reported = false;
+var stage = 'startup';
+try
+{
+    selftestResults = require('selftest-results');
+    results = selftestResults();
+}
+catch (x)
+{
+    console.log('Unable to load selftest-results.js (copy test/selftest-results.js into the current directory): ' + x);
+    nativeExit.call(process, 1);
+}
+
+function sanitizeDetail(v)
+{
+    var s = (v == null) ? '' : String(v), secrets = [digest_password, digest_username], i;
+    for (i = 0; i < secrets.length; ++i)
+    {
+        if (secrets[i] != null && secrets[i] != '') { s = s.split(secrets[i]).join('***'); }
+    }
+    return (s.length > 300 ? s.substring(0, 300) + '...' : s);
+}
+// Records one failed row and returns the rejection reason that marks it as already recorded.
+function fail(name, detail)
+{
+    var d = sanitizeDetail(detail);
+    results.record(name, false, d);
+    return ({ recorded: true, toString: function () { return (name + ': ' + d); } });
+}
+function isRecorded(e) { return (e != null && e.recorded === true); }
+function begin(name) { stage = name; }
+function ok() { results.record(stage, true, ''); }
+function exitNow()
+{
+    var s, i;
+    if (!reported)
+    {
+        reported = true;
+        if (jsonPath != null)
+        {
+            try { require('fs').writeFileSync(jsonPath, JSON.stringify(results.summary(), null, 1)); }
+            catch (e) { results.record('report-write', false, 'Unable to write ' + jsonPath + ': ' + sanitizeDetail(e)); }
+        }
+        try { console.setDestination(console.Destinations.STDOUT); } catch (x) { }
+        s = results.summary();
+        for (i = 0; i < s.results.length; ++i)
+        {
+            if (!s.results[i].ok) { process.stdout.write('FAILED: ' + s.results[i].name + (s.results[i].detail != '' ? ' (' + s.results[i].detail + ')' : '') + '\n'); }
+        }
+        process.stdout.write('Self-test results: ' + s.total + ' total, ' + s.passed + ' passed, ' + s.failures + ' failed\n');
+    }
+    nativeExit.call(process, results.summary().exitCode);
+}
+function startupFail(name, msg)
+{
+    console.log(msg);
+    results.record(name, false, msg);
+    exitNow();
+}
+
+var jsonArg = selftestResults.parseJsonPath(process.argv);
+jsonPath = jsonArg.path;
+if (jsonArg.error != null) { startupFail('arguments', jsonArg.error); }
+
 var Writable = require('stream').Writable;
 var meshcore = null;
 var TunnelPromises = [];
@@ -132,16 +201,14 @@ if (process.argv.getParameter('Timeout') != null)
     }
     if(isNaN(testTimeout))
     {
-        console.log('Invalid timeout specified: ' + process.argv.getParameter('Timeout'));
-        process.exit();
+        startupFail('arguments', 'Invalid timeout specified: ' + process.argv.getParameter('Timeout'));
     }
 }
 
 // Check Permissions... Need Root/Elevated Permissions
 if (!require('user-sessions').isRoot())
 {
-    console.log('self-test.js requires elevated permissions to run.');
-    process.exit();
+    startupFail('permissions', 'self-test.js requires elevated permissions to run.');
 }
 if (process.argv.getParameter('AltBinary') != null)
 {
@@ -163,6 +230,7 @@ if (process.argv.getParameter('help') != null)
     console.log('   --Delay                 If specified, will prompt the user to hit enter before starting unit tests');
     console.log('   --Digest                If specified, individually runs the HTTP Digest tests.');
     console.log('   --FileTransfer          If specified, individually runs the FileTransfer Unit Test');
+    console.log('   --json <path>           Writes the test results as JSON to <path>. The exit code is 1 if any test fails');
     console.log('   --KVM                   If specified, individually runs the KVM tests');
     console.log('   --LocalTests            If specified, runs the tests that are able to run locally');
     console.log('   --LocalDebug            Specifies a port number for the Local Web Debug Interface');
@@ -183,15 +251,13 @@ if (!localOnly)
 {
     if (process.argv.getParameter('AgentsFolder') == null)
     {
-        console.log('\nRequired parameter: AgentsFolder,  was not specified.');
-        process.exit();
+        startupFail('arguments', '\nRequired parameter: AgentsFolder,  was not specified.');
     }
     else
     {
         if (!require('fs').existsSync(process.argv.getParameter('AgentsFolder')))
         {
-            console.log('\nThe specified folder does not exist: ' + process.argv.getParameter('AgentsFolder'));
-            process.exit();
+            startupFail('arguments', '\nThe specified folder does not exist: ' + process.argv.getParameter('AgentsFolder'));
         }
     }
 }
@@ -204,8 +270,7 @@ if (process.argv.getParameter('LocalDebug') != null)
     }
     catch(z)
     {
-        console.log('Invalid Parameter specified for LocalDebug');
-        process.exit();
+        startupFail('arguments', 'Invalid Parameter specified for LocalDebug');
     }
 }
 if (process.argv.getParameter('RemoteDebug') != null)
@@ -216,8 +281,7 @@ if (process.argv.getParameter('RemoteDebug') != null)
     }
     catch (z)
     {
-        console.log('Invalid Parameter specified for RemoteDebug');
-        process.exit();
+        startupFail('arguments', 'Invalid Parameter specified for RemoteDebug');
     }
 }
 
@@ -771,53 +835,53 @@ server.on('upgrade', function (msg, sck, head)
 
         if (process.argv.getParameter('UserConsent') != null)
         {
-            UserConsent_Test().finally(function () { endTest(); });
+            runSelected('user consent', UserConsent_Test);
             return;
         }
         if (process.argv.getParameter('WebRTC') != null)
         {
-            WebRTC_Test().finally(function () { endTest(); });
+            runSelected('webrtc', WebRTC_Test);
             return;
         }
         if (process.argv.getParameter('FileTransfer') != null)
         {
-            FileTransfer_Test().finally(function () { endTest(); });
+            runSelected('file transfer', FileTransfer_Test);
             return;
         }
 
         if (process.argv.getParameter('Digest') != null)
         {
-            Digest_Test().finally(function () { endTest(); });
+            runSelected('digest', Digest_Test, true);
             return;
         }
         if (process.argv.getParameter('Terminal') != null)
         {
-            Terminal_Test().finally(function () { endTest(); });
+            runSelected('terminal', Terminal_Test);
             return;
         }
         if (process.argv.getParameter('KVM') != null)
         {
-            KVM_Test().finally(function () { endTest(); });
+            runSelected('kvm', KVM_Test);
             return;
         }
         if (process.argv.getParameter('AMT') != null)
         {
-            AMT_Detection().finally(function () { endTest(); });
+            runSelected('amt detection', AMT_Detection);
             return;
         }
         if (process.argv.getParameter('CLIP') != null)
         {
-            Clipboard_Test().finally(function () { endTest(); });
+            runSelected('clipboard', Clipboard_Test);
             return;
         }
         if (process.argv.getParameter('SMBIOS') != null)
         {
-            SMBIOS_Test().finally(function () { endTest(); });
+            runSelected('smbios', SMBIOS_Test);
             return;
         }
         if (process.argv.getParameter('MODULES') != null)
         {
-            MODULES_Test().finally(function () { endTest(); });
+            runSelected('modules', MODULES_Test, true);
             return;
         }
 
@@ -827,45 +891,56 @@ server.on('upgrade', function (msg, sck, head)
         if (console.getInfoLevel() == 0) { console.setDestination(console.Destinations.DISABLED); }
 
         process.stdout.write('   Agent sent version information to server................');
+        begin('version information');
 
         promises.CommitInfo.then(function ()
         {
             process.stdout.write('[OK]\n');
+            ok();
+            begin('agent info');
             process.stdout.write('   Agent sent AgentInfo to server..........................');
             return (promises.AgentInfo);
         }).then(function ()
         {
             process.stdout.write('[OK]\n');
+            ok();
+            begin('network info');
             process.stdout.write('   Agent sent Network Info to server.......................[WAITING]');
             return (promises.netinfo);
         }).then(function ()
         {
             process.stdout.write('\r');
             process.stdout.write('   Agent sent Network Info to server.......................[OK]      \n');
+            ok();
         }).then(function ()
         {
-            return(SMBIOS_Test());
+            return (runTest('smbios', SMBIOS_Test));
         }).then(function ()
         {
+            begin('core info');
             process.stdout.write('   Agent sent CoreInfo to server...........................[WAITING]');
             return (promises.coreinfo);
         }).then(function (v)
         {
             process.stdout.write('\r   Agent sent CoreInfo to server...........................[OK]     \n');
             process.stdout.write('      => ' + v + '\n');
+            ok();
         }).then(function ()
         {
-            return (AMT_Detection());
+            return (runTest('amt detection', AMT_Detection));
         }).then(function ()
         {
+            begin('tunnel');
             process.stdout.write('   Tunnel Test.............................................[WAITING]');
             return (createTunnel(0, 0));
         }).then(function (t)
         {
             process.stdout.write('\r   Tunnel Test.............................................[OK]      \n');
+            ok();
             t.end();
         }).then(function ()
         {
+            begin('console help');
             addTimeout(promises.help);
             global._client.command({ sessionid: 'user//foo//bar', rights: 4294967295, consent: 64, action: 'msg', type: 'console', value: 'help' });
             process.stdout.write('   Console Test (Help).....................................[WAITING]');
@@ -873,18 +948,26 @@ server.on('upgrade', function (msg, sck, head)
         }).then(function (v)
         {
             process.stdout.write('\r   Console Test (Help).....................................[OK]      \n');
+            ok();
             if (process.platform == 'freebsd')
             {
                 process.stdout.write('   CPUINFO Test............................................[NA]\n');
+                results.record('cpuinfo', true, 'not supported: freebsd');
                 return;
             }
+            begin('cpuinfo');
             process.stdout.write('   CPUINFO Test............................................[WAITING]');
             addTimeout(promises.cpuinfo);
             global._client.command({ sessionid: 'user//foo//bar', rights: 4294967295, consent: 64, action: 'msg', type: 'cpuinfo' });
             return (promises.cpuinfo);
         }).then(function (v)
         {
-            process.stdout.write('\r   CPUINFO Test............................................[OK]      \n');
+            if (stage == 'cpuinfo')
+            {
+                process.stdout.write('\r   CPUINFO Test............................................[OK]      \n');
+                ok();
+            }
+            begin('ps');
             process.stdout.write('   PS Test.................................................[WAITING]');
             addTimeout(promises.ps);
             global._client.command({ sessionid: 'user//foo//bar', rights: 4294967295, consent: 64, action: 'msg', type: 'ps' });
@@ -900,11 +983,13 @@ server.on('upgrade', function (msg, sck, head)
             {
                 process.stdout.write('\r   PS Test.................................................[FAILED]      \n');
                 process.stdout.write('   => ' + e + '\n');
-                return;
+                return (promise.reject(fail('ps', 'Invalid JSON: ' + e)));
             }
             process.stdout.write('\r   PS Test.................................................[OK]      \n');
             process.stdout.write('      => ' + p.keys().length + ' processes retrieved.\n');
+            ok();
 
+            begin('service enumeration');
             process.stdout.write('   Service Enumeration Test................................[WAITING]');
             addTimeout(promises.services);
             global._client.command({ sessionid: 'user//foo//bar', rights: 4294967295, consent: 64, action: 'msg', type: 'services' });
@@ -920,36 +1005,39 @@ server.on('upgrade', function (msg, sck, head)
             {
                 process.stdout.write('\r   Service Enumeration Test................................[INVALID JSON]\n');
                 process.stdout.write('      => ' + x + '\n');
-                return;
+                return (promise.reject(fail('service enumeration', 'Invalid JSON: ' + x)));
             }
             process.stdout.write('\r   Service Enumeration Test................................[OK]      \n');
             process.stdout.write('\r      => ' + services.length + ' services retrieved.\n');
+            ok();
         }).then(function ()
         {
-            return (Clipboard_Test());
+            return (runTest('clipboard', Clipboard_Test));
         }).then(function ()
         {
-            return (Digest_Test());
+            return (runTest('digest', Digest_Test, true));
         }).then(function ()
         {
-            return (WebRTC_Test());
+            return (runTest('webrtc', WebRTC_Test));
         }).then(function ()
         {
-            return (FileTransfer_Test());
+            return (runTest('file transfer', FileTransfer_Test));
         }).then(function ()
         {
-            return (Terminal_Test());
+            return (runTest('terminal', Terminal_Test));
         }).then(function ()
         {
-            return (KVM_Test());
+            return (runTest('kvm', KVM_Test));
         }).then(function ()
         {
             process.stdout.write('\nTesting Complete\n\n');
-            endTest();
+            automatedEnd();
         }).catch(function (e)
         {
+            if (reported) { return; }
+            if (!isRecorded(e)) { fail(stage, e); }
             process.stdout.write('\nTesting Failed (' + e + ')\n\n');
-            endTest();
+            automatedEnd();
         });
 
     });
@@ -967,11 +1055,13 @@ function MODULES_Test()
 function fs_test()
 {
     var ret = new promise(promise.defaultInit);
+    var step = 'fs.readFileSync()';
 
     process.stdout.write('   Module Tests:\n');
     process.stdout.write('      File System Tests\n');
     process.stdout.write('         fs.readFileSync().................................[WAITING]');
 
+    addTimeout(promises.fs_1);
     sendEval("global._fsh1=getHandleCount();");
     sendEval("var test1 = require('fs').readFileSync(process.execPath);");
     sendEval("global._fsh2=getHandleCount();");
@@ -980,11 +1070,13 @@ function fs_test()
     promises.fs_1.then(function (r)
     {
         process.stdout.write('\r         fs.readFileSync().................................[OK]     \n');
+        results.record(step, true, '');
         //process.stdout.write('            => Handle Counts (Pre/Post): ' + r.reason.pre + '/' + r.reason.post + '\n');
-    }).then(function ()
-    {
+
         var tmp = generateRandomString(5);
+        step = 'fs.writeFileSync()';
         process.stdout.write('         fs.writeFileSync()................................[WAITING]');
+        addTimeout(promises.fs_2);
         sendEval("var testh=getHandleCount();");
         sendEval("var testname='" + tmp + "';");
         sendEval("var testvalue=Buffer.alloc(" + generateRandomNumber(1024, 4096) + ");");
@@ -993,34 +1085,36 @@ function fs_test()
         sendEval("var testx = require('fs').existsSync(testname);");
         sendEval("var testcount=getHandleCount();");
         sendEval("selfTestResponse('fs_2', testx, {pre: testh, post: testcount});");
-    });
-
-    promises.fs_2.then(function (r)
+        return (promises.fs_2);
+    }).then(function (r)
     {
         process.stdout.write('\r         fs.writeFileSync()................................[OK]     \n');
         process.stdout.write('         fs.existsSync()...................................[OK]     \n');
+        results.record('fs.writeFileSync()', true, '');
+        results.record('fs.existsSync()', true, '');
         //process.stdout.write('            => Handle Counts (Pre/Post): ' + r.reason.pre + '/' + r.reason.post + '\n');
-    }).then(function ()
-    {
+
+        step = 'fs.renameSync()';
         process.stdout.write('         fs.renameSync()...................................[WAITING]');
+        addTimeout(promises.fs_3);
         sendEval("var renamedfile = '" + generateRandomString(5) + "'");
         sendEval("testh=getHandleCount();");
         sendEval("require('fs').renameSync(testname,renamedfile);");
         sendEval("testcount=getHandleCount();");
         sendEval("var testx = !require('fs').existsSync(testname) && require('fs').existsSync(renamedfile);");
         sendEval("selfTestResponse('fs_3', testx, {pre: testh, post: testcount});");
-    });
-
-    promises.fs_3.then(function (r)
+        return (promises.fs_3);
+    }).then(function (r)
     {
         process.stdout.write('\r         fs.renameSync()...................................[OK]     \n');
+        results.record(step, true, '');
         //process.stdout.write('            => Handle Counts (Pre/Post): ' + r.reason.pre + '/' + r.reason.post + '\n');
 
         ret.resolve();
-    }).catch(function ()
+    }).catch(function (e)
     {
-        process.stdout.write('\r         fs.renameSync()...................................[FAILED] \n');
-        ret.reject('rename failed');
+        process.stdout.write('\r         ' + step + '...................................[FAILED] \n');
+        ret.reject(fail(step, e));
     });
 
     return (ret);
@@ -1033,34 +1127,43 @@ function SMBIOS_Test()
     {
         case 'win32':
             process.stdout.write('   Agent sent SMBIOS info to server........................[WAITING]');
+            addTimeout(promises.smbios);
             ret = promises.smbios;
             break;
         case 'linux':
             process.stdout.write('   Agent sent SMBIOS info to server........................[WAITING]');
             ret = (promises.smbios.ret = new promise(promise.defaultInit));
             sendEval("try { global.sm = require('smbios'); } catch (ex) { }");
-            sendEval("if(global.sm!=null) { global.sm.get(function (x) { selfTestResponse('smbios_check', true, x!=null); }); }");
+            sendEval("if(global.sm!=null) { global.sm.get(function (x) { selfTestResponse('smbios_check', true, x!=null); }); } else { selfTestResponse('smbios_check', true, false); }");
+            addTimeout(promises.smbios_check);
             promises.smbios_check.then(function (j)
             {
                 if (j.reason === true)
                 {
+                    addTimeout(promises.smbios);
                     promises.smbios.then(function ()
                     {
                         process.stdout.write('\r   Agent sent SMBIOS info to server........................[OK]     \n');
                         promises.smbios.ret.resolve();
+                    }, function (e)
+                    {
+                        promises.smbios.ret.reject(e);
                     });
                 }
                 else
                 {
                     process.stdout.write('\r   Agent sent SMBIOS info to server........................[NOT SUPPORTED]\n');
-                    promises.smbios.ret.resolve();
+                    promises.smbios.ret.resolve('not supported: SMBIOS not available');
                 }
+            }, function (e)
+            {
+                promises.smbios.ret.reject(e);
             });
             break;
         default:
             process.stdout.write('   Agent sent SMBIOS info to server........................[NA]\n');
             ret = new promise(promise.defaultInit);
-            ret.resolve();
+            ret.resolve('not supported: SMBIOS on ' + process.platform);
             break;
     }
     return (ret);
@@ -1302,6 +1405,7 @@ function Terminal_Test()
                 process.stdout.write('      => CONPTY NOT Supported on this Platform\n');
                 process.stdout.write('         => PowerShell ROOT Terminal.......................[SKIPPING]\n');
                 process.stdout.write('         => PowerShell USER Terminal.......................[SKIPPING]\n');
+                results.record('terminal powershell', true, 'not supported: ConPTY unavailable');
             }
         });
 
@@ -1377,12 +1481,12 @@ function AMT_Detection()
         else
         {
             process.stdout.write('      => NOT DETECTED\n');
-            ret.resolve();
+            ret.resolve('not supported: AMT not detected');
         }
     }).catch(function ()
     {
         process.stdout.write('      => NOT DETECTED\n');
-        ret.resolve();
+        ret.resolve('not supported: AMT not detected');
     });
     return (ret);
 }
@@ -1396,7 +1500,7 @@ function KVM_Test()
         if (require('monitor-info').kvm_x11_support == false)
         {
             process.stdout.write('      => Support not detected on this platform\n');
-            promises.kvm.resolve();
+            promises.kvm.resolve('not supported: X11 support not detected');
             return (promises.kvm);
         }
     }
@@ -1490,9 +1594,12 @@ function KVM_Test()
         });
         t.on('end', function () { });
 
+        addTimeout(promises.kvm.Connected);
+        promises.kvm.step = 'connection';
         promises.kvm.Connected.then(function ()
         {
             process.stdout.write('         => Display Info Received..........................[WAITING]');
+            promises.kvm.step = 'display info';
             promises.kvm.DisplayInfo.timeout = setTimeout(function () { promises.kvm.DisplayInfo.resolve([]); }, 3000);
             return (promises.kvm.DisplayInfo);
         }).then(function (v)
@@ -1514,92 +1621,102 @@ function KVM_Test()
         }).then(function ()
         {
             process.stdout.write('         => Display Selection Received.....................[WAITING]');
+            promises.kvm.step = 'display selection';
+            addTimeout(promises.kvm.Selected);
             return (promises.kvm.Selected);
         }).then(function ()
         {
             process.stdout.write('\r         => Display Selection Received.....................[OK]     \n');
             process.stdout.write('         => Screen Resolution..............................[WAITING]');
+            promises.kvm.step = 'screen resolution';
+            addTimeout(promises.kvm.ScreenSize);
             return (promises.kvm.ScreenSize);
         }).then(function (s)
         {
             process.stdout.write('\r         => Screen Resolution..............................[OK]     \n');
             process.stdout.write('         => JUMBO Packet Received..........................[WAITING]');
+            promises.kvm.step = 'JUMBO packet';
+            addTimeout(promises.kvm.Jumbo);
             return (promises.kvm.Jumbo);
         }).then(function ()
         {
             process.stdout.write('\r         => JUMBO Packet Received..........................[OK]     \n');
             process.stdout.write('         => JPEG Received..................................[WAITING]');
+            promises.kvm.step = 'JPEG';
+            addTimeout(promises.kvm.Picture);
             return (promises.kvm.Picture);
         }).then(function ()
         {
             process.stdout.write('\r         => JPEG Received..................................[OK]     \n');
             promises.kvm.resolve();
+        }).catch(function (e)
+        {
+            promises.kvm.reject('KVM failed waiting for ' + promises.kvm.step + ' (' + e + ')');
         });
 
 
         t.write('c');
         t.write('2'); // Request KVM
+    }).catch(function (e)
+    {
+        promises.kvm.reject('KVM tunnel failed: ' + e);
     });
 
     return (promises.kvm);
 }
-function Digest_Test()
+function digestRequest(id, path)
 {
     digest_realm = generateRandomRealm();
     digest_username = generateRandomString(generateRandomNumber(5, 10));
     digest_password = generateRandomString(generateRandomNumber(8, 20));
 
-    process.stdout.write('   HTTP Digest Test\n');
-    process.stdout.write('      => Basic.............................................[WAITING]');
-
+    addTimeout(promises[id]);
     sendEval("var digest = require('http-digest').create('" + digest_username + "', '" + digest_password + "');");
     sendEval("digest.http = require('http');");
-    sendEval("var options = { protocol: 'https:', host: '127.0.0.1', port: " + server.address().port + ", path: '/', method: 'POST', rejectUnauthorized: false };");
+    sendEval("var options = { protocol: 'https:', host: '127.0.0.1', port: " + server.address().port + ", path: '" + path + "', method: 'POST', rejectUnauthorized: false };");
     sendEval("var req = digest.request(options);");
-    sendEval("req.on('error', function (e) { selfTestResponse('digest', false, JSON.stringify(e)); req = null; });");
-    sendEval("req.on('response', function (imsg) { selfTestResponse('digest', true); });");
+    sendEval("req.on('error', function (e) { selfTestResponse('" + id + "', false, 'Request error: ' + (e != null && e.message != null ? e.message : 'unknown')); req = null; });");
+    // Only a 200 response with the complete expected body (see the POST handler of the test server) is a success
+    sendEval("req.on('response', function (imsg) { var body = ''; imsg.on('data', function (c) { body += c.toString(); }); imsg.on('end', function () { if (imsg.statusCode === 200 && body === '<html>Success!</html>') { selfTestResponse('" + id + "', true); } else { selfTestResponse('" + id + "', false, 'Unexpected response: status ' + imsg.statusCode + ', ' + body.length + ' body bytes'); } }); });");
     sendEval("req.end('TestData');");
+}
+function Digest_Test()
+{
+    var ret = new promise(promise.defaultInit);
+    var current = 'digest basic';
 
-    promises.digest.then(function (v)
+    process.stdout.write('   HTTP Digest Test\n');
+    process.stdout.write('      => Basic.............................................[WAITING]');
+    digestRequest('digest', '/');
+
+    promises.digest.then(function ()
     {
         process.stdout.write('\r      => Basic.............................................[OK]     \n');
+        results.record(current, true, '');
+        current = 'digest qop auth';
         process.stdout.write('      => QOP = auth........................................[WAITING]');
-
-        digest_realm = generateRandomRealm();
-        digest_username = generateRandomString(generateRandomNumber(5, 10));
-        digest_password = generateRandomString(generateRandomNumber(8, 20));
-
-        sendEval("digest = require('http-digest').create('" + digest_username + "', '" + digest_password + "');");
-        sendEval("digest.http = require('http');");
-        sendEval("var options = { protocol: 'https:', host: '127.0.0.1', port: " + server.address().port + ", path: '/auth', method: 'POST', rejectUnauthorized: false };");
-        sendEval("var req = digest.request(options);");
-        sendEval("req.on('error', function (e) { selfTestResponse('digest_auth', false, JSON.stringify(e)); req = null; });");
-        sendEval("req.on('response', function (imsg) { selfTestResponse('digest_auth', true); });");
-        sendEval("req.end('TestData');");
-    });
-
-    promises.digest_auth.then(function ()
+        digestRequest('digest_auth', '/auth');
+        return (promises.digest_auth);
+    }).then(function ()
     {
         process.stdout.write('\r      => QOP = auth........................................[OK]     \n');
+        results.record(current, true, '');
+        current = 'digest qop auth-int';
         process.stdout.write('      => QOP = auth-int....................................[WAITING]');
-
-        digest_realm = generateRandomRealm();
-        digest_username = generateRandomString(generateRandomNumber(5, 10));
-        digest_password = generateRandomString(generateRandomNumber(8, 20));
-
-        sendEval("digest = require('http-digest').create('" + digest_username + "', '" + digest_password + "');");
-        sendEval("digest.http = require('http');");
-        sendEval("var options = { protocol: 'https:', host: '127.0.0.1', port: " + server.address().port + ", path: '/auth-int', method: 'POST', rejectUnauthorized: false };");
-        sendEval("var req = digest.request(options);");
-        sendEval("req.on('error', function (e) { selfTestResponse('digest_authint', false, JSON.stringify(e)); req = null; });");
-        sendEval("req.on('response', function (imsg) { selfTestResponse('digest_authint', true); });");
-        sendEval("req.end('TestData');");
-    });
-
-    return (promises.digest_authint.then(function ()
+        digestRequest('digest_authint', '/auth-int');
+        return (promises.digest_authint);
+    }).then(function ()
     {
         process.stdout.write('\r      => QOP = auth-int....................................[OK]     \n');
-    }));
+        results.record(current, true, '');
+        ret.resolve();
+    }).catch(function (e)
+    {
+        process.stdout.write('\r      => ' + current + ' [FAILED]\n');
+        ret.reject(fail(current, e));
+    });
+
+    return (ret);
 }
 
 function UserConsent_Test()
@@ -1614,7 +1731,7 @@ function WebRTC_Test()
     promises.webrtc_test.timeout = setTimeout(function ()
     {
         process.stdout.write('\n *TIMEOUT*\n');
-        promises.webrtc_test.resolve();
+        promises.webrtc_test.reject('WebRTC test timed out after ' + testTimeout + ' seconds');
     }, testTimeout * 1000);
     process.stdout.write('   WebRTC Test\n');
     process.stdout.write('      => Recieved Initial Offer............................[WAITING]');
@@ -1676,7 +1793,7 @@ function Clipboard_Test()
     {
         // X11 Support Missing, so Clipboard is not supported
         process.stdout.write('   Clipboard Test..........................................[NOT SUPPORTED]\n');
-        promises.setclip.resolve();
+        promises.setclip.resolve('not supported: X11 support not detected');
         return (promises.setclip);
     }
 
@@ -1693,7 +1810,7 @@ function Clipboard_Test()
         if (!v.success)
         {
             process.stdout.write('\r   Clipboard Test..........................................[FAILED TO SET]\n');
-            return;
+            return (promise.reject('Failed to set the clipboard'));
         }
         addTimeout(promises.getclip);
         global._client.command({ sessionid: 'user//foo//bar', rights: 4294967295, consent: 64, action: 'msg', type: 'getclip' });
@@ -1709,6 +1826,7 @@ function Clipboard_Test()
             process.stdout.write('\r   Clipboard Test..........................................[FAILED]  \n');
             process.stdout.write('      => Expected: ' + global._cliptest + '\n');
             process.stdout.write('      => Received: ' + v.data + '\n');
+            return (promise.reject('Clipboard mismatch: expected ' + global._cliptest + ', received ' + v.data));
         }
     });
     return (r);
@@ -1873,6 +1991,60 @@ function endTest()
     require('agent-installer').fullUninstall(paramsString);
     console.setDestination(console.Destinations.STDOUT);
 }
+
+// Automated runs end here: cleanup (endTest) runs at most once and the exit code follows the recorded results.
+var finalizing = false;
+function automatedEnd()
+{
+    var hook;
+    if (finalizing) { return; }
+    finalizing = true;
+
+    // The installer's cleanup finishes with a bare process.exit(). Route it through exitNow(), so the report and the exit code are applied once cleanup is done.
+    hook = function () { exitNow(); };
+    process.exit = hook;
+    if (process.exit !== hook) { process.stdout.write('WARNING: unable to intercept process.exit(); the exit code may not reflect the results\n'); }
+    setTimeout(function ()
+    {
+        if (reported) { return; }
+        results.record('cleanup', false, 'Timeout waiting for cleanup to finish');
+        exitNow();
+    }, 60000);
+
+    try { endTest(); }
+    catch (e)
+    {
+        if (reported) { throw e; }
+        results.record('cleanup', false, sanitizeDetail(e));
+        exitNow();
+    }
+}
+// Runs one test boundary and records exactly one row for it. A string result starting with 'not supported' is kept as the row detail.
+function runTest(name, fn, ownRows)
+{
+    var out = new promise(promise.defaultInit);
+    var p;
+    try { p = fn(); } catch (x) { p = promise.reject(x); }
+    if (p == null || p._ObjectID != 'promise')
+    {
+        results.record(name, true, '');
+        out.resolve(p);
+        return (out);
+    }
+    p.then(function (v)
+    {
+        if (ownRows !== true) { results.record(name, true, (typeof (v) == 'string' && v.indexOf('not supported') == 0) ? v : ''); }
+        out.resolve(v);
+    }, function (e)
+    {
+        out.reject(isRecorded(e) ? e : fail(name, e));
+    });
+    return (out);
+}
+function runSelected(name, fn, ownRows)
+{
+    runTest(name, fn, ownRows).then(automatedEnd, automatedEnd);
+}
 function sendEval(cmd)
 {
     global._client.command({ sessionid: 'user//foo//bar', rights: 4294967295, consent: 64, action: 'msg', type: 'console', value: 'eval "' + cmd + '"' });
@@ -1994,9 +2166,18 @@ if (localOnly)
 {
     console.log('Running Local Tests');
     eventtests();
-    promisetest();
 
-    process.exit();
+    var localTimer = setTimeout(function () { results.record('promise tests', false, 'Timeout'); exitNow(); }, testTimeout * 1000);
+    promisetest().then(function ()
+    {
+        clearTimeout(localTimer);
+        exitNow();
+    }, function (e)
+    {
+        clearTimeout(localTimer);
+        fail('promise tests', e);
+        exitNow();
+    });
 }
 
 
@@ -2045,6 +2226,7 @@ function eventtests()
 
     res = (global.evresults.A==3 && global.evresults.B==1) ? 'OK' : 'FAILED'
     console.log('      newListener dispatched correctly with on/once/prepend/prependOnce..............................[' + res + ']');
+    results.record('events: newListener dispatch', res == 'OK', res == 'OK' ? '' : 'A=' + global.evresults.A + ' B=' + global.evresults.B);
 
     obj.emit('B');
     obj.emit('B');
@@ -2056,51 +2238,64 @@ function eventtests()
 
     res = (global.evresults.B_Trig == 1) ? 'OK' : 'FAILED';
     console.log('      once events correctly auto unregister..........................................................[' + res + ']');
+    results.record('events: once auto unregister', res == 'OK', res == 'OK' ? '' : 'B_Trig=' + global.evresults.B_Trig);
 
     res = (global.evresults.A_Rem == 2 && global.evresults.B_Rem == 1) ? 'OK' : 'FAILED';
     console.log('      removeListener correctly dispatched unsubscriptions............................................[' + res + ']');
+    results.record('events: removeListener', res == 'OK', res == 'OK' ? '' : 'A_Rem=' + global.evresults.A_Rem + ' B_Rem=' + global.evresults.B_Rem);
 
     res = (global.evresults.A_Res == 'A12122') ? 'OK' : 'FAILED';
     console.log('      events are dispatched in correct order.........................................................[' + res + ']');
+    results.record('events: dispatch order', res == 'OK', res == 'OK' ? '' : 'A_Res=' + global.evresults.A_Res);
 }
 
 function promisetest()
 {
     var promise = require('promise');
+    var all = new promise(promise.defaultInit);
+    var pending = 3;
 
     console.log('   Promise Tests');
 
-    var ret = new promise(promise.defaultInit);
-    var ret2 = new promise(promise.defaultInit);
-    var res = '';
+    function done()
+    {
+        if (--pending == 0) { all.resolve(); }
+    }
+    function check(name, actual, expected)
+    {
+        var good = (actual === expected);
+        console.log('      ' + name + ': ' + actual + (good ? ' [OK]' : ' [FAILED] (expected ' + expected + ')'));
+        results.record(name, good, good ? '' : 'expected ' + expected + ', got ' + actual);
+    }
 
-    ret.then(function () { res += '1'; }).
-    then(function () { res += '2'; }).
-    then(function () { res += '3'; });
+    // Ordinary chain
+    var r1 = new promise(promise.defaultInit);
+    var res1 = '';
+    r1.then(function () { res1 += '1'; }).
+    then(function () { res1 += '2'; }).
+    then(function () { res1 += '3'; check('promise chain order', res1, '123'); done(); });
+    r1.resolve();
 
-    ret.resolve();
-    console.log(res);
+    // Nested promise that is still pending
+    var r2 = new promise(promise.defaultInit);
+    var n2 = new promise(promise.defaultInit);
+    var res2 = '';
+    r2.then(function () { res2 += '1'; }).
+    then(function () { return (n2); }).
+    then(function () { res2 += '3'; check('promise nested pending: after resolve', res2, '13'); done(); });
+    r2.resolve();
+    check('promise nested pending: before resolve', res2, '1');
+    n2.resolve();
 
-    var ret = new promise(promise.defaultInit);
-    var res = '';
+    // Nested promise that rejects (a fresh promise; a settled one cannot test rejection)
+    var r3 = new promise(promise.defaultInit);
+    var n3 = new promise(promise.defaultInit);
+    var res3 = '';
+    r3.then(function () { res3 += '1'; }).
+    then(function () { return (n3); }).
+    then(function () { res3 += '3'; }).catch(function () { res3 += 'E'; check('promise nested rejected', res3, '1E'); done(); });
+    r3.resolve();
+    n3.reject('nope');
 
-    ret.then(function () { res += '1'; }).
-    then(function () { return (ret2); }).
-    then(function () { res += '3'; });
-
-    ret.resolve();
-    console.log(res);
-    ret2.resolve();
-    console.log(res);
-
-    var ret = new promise(promise.defaultInit);
-    var res = '';
-
-    ret.then(function () { res += '1'; }).
-    then(function () { return (ret2); }).
-    then(function () { res += '3'; }).catch(function (){ res += 'E'; });
-
-    ret.resolve();
-    ret2.reject('nope');
-    console.log('X: ' + res);
+    return (all);
 }

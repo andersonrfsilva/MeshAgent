@@ -136,3 +136,51 @@ MeshService64 ..\test\self-test.js --AgentsFolder="C:\GITHub\MeshCentral\agents"
 **LocalDebug:** If specified, this will enable the WebDebug Web interface on the specified port, for the local test tool. This is useful for debugging things like WebRTC, DTLS, etc.
 
 **RemoteDebug:** If specified, this will enable the WebDebug Web interface on the specified port, for the agent. This is useful for debugging things like WebRTC, DTLS, etc.
+
+### Using the Tests as a CI Gate
+
+There are two JavaScript self-test entry points. Both run inside the agent's Duktape runtime, never under Node, and both can fail a CI job through their exit code.
+
+|Entry point|Invocation|
+|---|---|
+|`test/self-test.js` (simulated server)|`MeshAgent test/self-test.js --AgentsFolder=<MeshCentral-agents-path> --json <report-path>`|
+|`modules/agent-selftest.js` (stand-alone, IPC)|`./MeshAgent --selfTest=1 --json <report-path>`|
+
+Both entry points load the companion helper `test/selftest-results.js` through the agent's module loader, which looks for `selftest-results.js` in the current working directory. Copy `selftest-results.js` from `test/` into the directory the agent is started from (for the stand-alone module, next to `agent-selftest.js` and the executable). If the helper cannot be loaded, the run prints a message and exits with 1.
+
+The `--json <path>` option takes the path as a separate argument (`--json=<path>` also works). A missing path is a failed `arguments` result.
+
+**Exit code and report:**
+- The exit code is 0 when every recorded result passed.
+- Any failed test, setup, cleanup, or report-write result gives exit code 1. This includes invalid arguments, a missing agent service, a timeout, and a failed JSON write.
+- Cleanup runs once, before the exit: `self-test.js` uninstalls the test service, and `agent-selftest.js` restarts the core to undo its changes.
+- When `--json` is given, the report is written before the process exits. If the report cannot be written, a `report-write` failure is added to the printed summary and the exit code is 1. The write is not retried.
+- A test that fails stops the dependent tests after it. Tests that never ran have no row and are not reported as passed.
+- A test the platform does not support is a passing row whose `detail` starts with `not supported:`. It does not prove that the capability works.
+
+**Report schema:** UTF-8 JSON, rows in the order they were recorded.
+
+```json
+{
+ "results": [
+  { "name": "tunnel", "ok": true, "detail": "" },
+  { "name": "clipboard", "ok": true, "detail": "not supported: X11 support not detected" },
+  { "name": "digest qop auth", "ok": false, "detail": "Unexpected response: status 401, 0 body bytes" }
+ ],
+ "total": 3,
+ "passed": 2,
+ "failures": 1,
+ "exitCode": 1
+}
+```
+
+`exitCode` is 0 when `failures` is 0, otherwise 1. Details never contain the randomized digest credentials.
+
+**Interactive modes:** Console Mode and Privacy Bar remain interactive and are not automated suites. Delay still waits for a key press before the normal suite starts.
+
+**Levels of verification:**
+- Syntax check: `node -c test/self-test.js && node -c modules/agent-selftest.js && node -c test/selftest-results.js`. This does not execute agent code.
+- Pure helper unit test: `node --test test/selftest-results.test.js`. It tests only the result collector and the `--json` parser. It does not load either entry point.
+- Agent runtime integration: the live runs above. They install a test service, restart a core, and can need a GUI session, so they are not part of the Node checks.
+
+Report a live agent run as "not run" unless it was executed on a prepared agent. The syntax check and the helper unit test do not prove Duktape module loading or the runtime exit code.
