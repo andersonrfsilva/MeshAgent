@@ -1208,6 +1208,7 @@ void ILibDuktape_net_server_IPC_EndSink(ILibDuktape_DuplexStream *stream, void *
 	if (winIPC != NULL && winIPC->mServer != NULL)
 	{
 		duk_context *_ctx = winIPC->ctx;
+		int entryTop = duk_get_top(_ctx);
 		duk_push_heapptr(winIPC->ctx, winIPC->mServer);							// [server]
 		int needEmitClose = Duktape_GetBooleanProperty(winIPC->ctx, -1, ILibDuktape_net_server_closed_needEmit, 0);
 
@@ -1258,7 +1259,7 @@ void ILibDuktape_net_server_IPC_EndSink(ILibDuktape_DuplexStream *stream, void *
 				}
 			}
 		}
-		duk_pop_3(_ctx);															// ...
+		duk_set_top(_ctx, entryTop);												// ...
 	}
 }
 duk_ret_t ILibDuktape_net_server_IPC_ConnectSink_Finalizer(duk_context *ctx)
@@ -1329,6 +1330,9 @@ BOOL ILibDuktape_net_server_IPC_ConnectSink(void *chain, HANDLE event, ILibWaitH
 		}
 
 
+		duk_context *ctx = winIPC->ctx;
+		int entryTop = duk_get_top(ctx);
+		duk_push_heapptr(ctx, winIPC->ipcreserved);										// [buffer] keeps winIPC alive until the handler has returned
 		winIPC->clientConnected = TRUE;
 		ILibDuktape_EventEmitter_SetupEmit(winIPC->ctx, winIPC->mServer, "connection");	// [emit][this][connection]
 		duk_push_object(winIPC->ctx);													// [emit][this][connection][socket]
@@ -1348,11 +1352,12 @@ BOOL ILibDuktape_net_server_IPC_ConnectSink(void *chain, HANDLE event, ILibWaitH
 		ILibDuktape_EventEmitter_AddHook(ILibDuktape_EventEmitter_GetEmitter(winIPC->ctx, -1), "end", ILibDuktape_net_socket_ipc_dataHookCallback);
 		ILibDuktape_CreateEventWithSetterEx(winIPC->ctx, "descriptorMetadata", ILibDuktape_net_server_IPC_connection_metadata);
 		ILibDuktape_EventEmitter_PrependOnce(winIPC->ctx, -1, "~", ILibDuktape_net_server_IPC_ConnectSink_Finalizer);
-		if (duk_pcall_method(winIPC->ctx, 2) != 0)
+		if (duk_pcall_method(ctx, 2) != 0)
 		{
-			ILibDuktape_Process_UncaughtExceptionEx(winIPC->ctx, "Error emitting net.ipcSocket.connection");
+			ILibDuktape_Process_UncaughtExceptionEx(ctx, "Error emitting net.ipcSocket.connection");
 		}
-		duk_pop(winIPC->ctx);
+		// The handler may have ended the socket, which drops its last reference and frees winIPC, so only the saved context is used from here.
+		if (duk_ctx_is_alive(ctx)) { duk_set_top(ctx, entryTop); }
 	}
 	return(FALSE);
 }
@@ -1604,6 +1609,7 @@ duk_ret_t ILibDuktape_net_server_listen(duk_context *ctx)
 		}
 		//printf("ConnectNamedPipe(%s)\n", ipc);
 		duk_push_sprintf(ctx, "net.ipcServer [listen: %s]", ipc);
+		// A client that connects before this call completes the connection without signaling the overlapped event, so signal it here or the accept would be lost
 #ifdef ILIB_PROCESSPIPE_TESTING
 		HANDLE testClient = INVALID_HANDLE_VALUE;
 		char testConnect[2];
