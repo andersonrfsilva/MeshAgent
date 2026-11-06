@@ -501,15 +501,15 @@ int MeshInfo_PowerState(enum AgentPowerStateActions flg, int force)
 	switch (flg)
 	{
 	case POWERSTATE_SHUTDOWN: // SHUTDOWN
-		InitiateSystemShutdownEx(NULL, NULL, 30, TRUE, FALSE, SHTDN_REASON_MINOR_OTHER);
-		break;
+		return InitiateSystemShutdownEx(NULL, NULL, 30, force != 0, FALSE, SHTDN_REASON_MINOR_OTHER) != FALSE;
 	case POWERSTATE_REBOOT: // REBOOT
-		InitiateSystemShutdownEx(NULL, NULL, 30, TRUE, TRUE, SHTDN_REASON_MINOR_OTHER);
-		break;
+		return InitiateSystemShutdownEx(NULL, NULL, 30, force != 0, TRUE, SHTDN_REASON_MINOR_OTHER) != FALSE;
 	}
 	return 1;
 #else
 	TOKEN_PRIVILEGES tp;
+	TOKEN_PRIVILEGES previous = { 0 };
+	DWORD previousSize = sizeof(previous);
 	BOOL fResult = 0;
 	HANDLE ht;
 
@@ -531,11 +531,21 @@ int MeshInfo_PowerState(enum AgentPowerStateActions flg, int force)
 	// Attempt to exit
 	if (flg > POWERSTATE_HIBERNATE) return 0; // NOP
 	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &ht)) return 0;
-	LookupPrivilegeValue(NULL, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid);
+	if (!LookupPrivilegeValue(NULL, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid)) { CloseHandle(ht); return 0; }
 	tp.PrivilegeCount = 1;
 	tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-	AdjustTokenPrivileges(ht, FALSE, &tp, 0, (PTOKEN_PRIVILEGES)NULL, 0);
-	if (GetLastError() != ERROR_SUCCESS) { CloseHandle(ht); return 0; }
+	SetLastError(ERROR_SUCCESS);
+	if (!AdjustTokenPrivileges(ht, FALSE, &tp, sizeof(previous), &previous, &previousSize))
+	{
+		CloseHandle(ht);
+		return 0;
+	}
+	if (GetLastError() != ERROR_SUCCESS)
+	{
+		AdjustTokenPrivileges(ht, FALSE, &previous, 0, NULL, NULL);
+		CloseHandle(ht);
+		return 0;
+	}
 
 	switch (flg)
 	{
@@ -544,10 +554,10 @@ int MeshInfo_PowerState(enum AgentPowerStateActions flg, int force)
 		else fResult = ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED);
 		break;
 	case POWERSTATE_SHUTDOWN: // SHUTDOWN
-		fResult = InitiateSystemShutdown(NULL, NULL, 30, TRUE, FALSE);
+		fResult = InitiateSystemShutdown(NULL, NULL, 30, force != 0, FALSE);
 		break;
 	case POWERSTATE_REBOOT: // REBOOT
-		fResult = InitiateSystemShutdown(NULL, NULL, 30, TRUE, TRUE);
+		fResult = InitiateSystemShutdown(NULL, NULL, 30, force != 0, TRUE);
 		break;
 	case POWERSTATE_SLEEP: // SLEEP
 		fResult = SetSystemPowerState(TRUE, force);
@@ -557,12 +567,11 @@ int MeshInfo_PowerState(enum AgentPowerStateActions flg, int force)
 		break;
 	}
 
-	if (!fResult) { CloseHandle(ht); return 0; }
-	tp.Privileges[0].Attributes = 0;
-	AdjustTokenPrivileges(ht, FALSE, &tp, 0, (PTOKEN_PRIVILEGES)NULL, 0);
+	SetLastError(ERROR_SUCCESS);
+	if (!AdjustTokenPrivileges(ht, FALSE, &previous, 0, NULL, NULL) || GetLastError() != ERROR_SUCCESS) { fResult = FALSE; }
 	CloseHandle(ht);
 
-	return 1;
+	return fResult != FALSE;
 #endif
 }
 

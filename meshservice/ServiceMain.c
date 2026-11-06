@@ -24,6 +24,7 @@ limitations under the License.
 
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>
 #include <windows.h>
 #include <winhttp.h>
 #include <shlobj.h>
@@ -44,6 +45,29 @@ limitations under the License.
 
 #include <WtsApi32.h>
 
+static int Service_ParseAddress(const char *text, uint64_t *address)
+{
+	uint64_t value = 0, maximum = (uint64_t)(uintptr_t)-1;
+	unsigned int digit;
+	if (text == NULL || text[0] != '0' || text[1] != 'x' || text[2] == 0) { return 0; }
+	for (text += 2; *text != 0; ++text)
+	{
+		if (*text >= '0' && *text <= '9') { digit = *text - '0'; }
+		else if (*text >= 'a' && *text <= 'f') { digit = *text - 'a' + 10; }
+		else if (*text >= 'A' && *text <= 'F') { digit = *text - 'A' + 10; }
+		else { return 0; }
+		if (value > (maximum - digit) / 16) { return 0; }
+		value = value * 16 + digit;
+	}
+	*address = value;
+	return 1;
+}
+
+static int Service_IsUpdate(const char *argument)
+{
+	return argument != NULL && strlen(argument) >= 8 && memcmp(argument, "-update:", 8) == 0;
+}
+
 TCHAR* serviceFile = TEXT("Mesh Agent");
 TCHAR* serviceName = TEXT("Mesh Agent background service");
 
@@ -55,6 +79,11 @@ INT_PTR CALLBACK DialogHandler2(HWND, UINT, WPARAM, LPARAM);
 MeshAgentHostContainer *agent = NULL;
 DWORD g_serviceArgc;
 char **g_serviceArgv;
+static SRWLOCK serviceLock = SRWLOCK_INIT;
+static int serviceStopRequested = 0;
+static int serviceInitialized = 0;
+/* Connection retries remove timers keyed by agent; stopping must have a separate identity. */
+static MeshAgentHostContainer *serviceStopTimer = NULL;
 extern int gRemoteMouseRenderDefault;
 char *DIALOG_LANG = NULL;
 
@@ -81,15 +110,15 @@ extern DWORD WINAPI kvm_server_mainloop(LPVOID Param);
 #endif
 
 #include <Shlwapi.h>
-#define SmoothingModeAntiAlias 5
-#define InterpolationModeBicubic 8
+#define SmoothingModeAntiAlias 4
+#define InterpolationModeBicubic 4
 
 
 HMODULE _gdip = NULL;
 HMODULE _shm = NULL;
 typedef int(__stdcall *_GdipCreateBitmapFromStream)(void *stream, void **bitmap);
 typedef int(__stdcall *_GdiplusStartup)(void **token, void *input, void *obj);
-typedef int(__stdcall *_GdiplusShutdown)(void *token);
+typedef void(__stdcall *_GdiplusShutdown)(void *token);
 typedef IStream*(__stdcall *_SHCreateMemStream)(void *buffer, uint32_t bufferLen);
 typedef int(__stdcall *_GdipCreateHBITMAPFromBitmap)(void *bitmap, HBITMAP *hbReturn, int background);
 typedef int(__stdcall *_GdipGetImagePixelFormat)(void *image, int *format);
@@ -102,6 +131,7 @@ typedef int(__stdcall *_GdipSetSmoothingMode)(void *graphics, int smoothingMode)
 typedef int(__stdcall *_GdipSetInterpolationMode)(void *graphics, int interpolationMode);
 typedef int(__stdcall *_GdipDrawImageRectI)(void *graphics, void *image, int x, int y, int width, int height);
 typedef int(__stdcall *_GdipDisposeImage)(void *image);
+typedef int(__stdcall *_GdipDeleteGraphics)(void *graphics);
 typedef HRESULT(__stdcall *DpiAwarenessFunc)(PROCESS_DPI_AWARENESS);
 
 _GdipCreateBitmapFromStream __GdipCreateBitmapFromStream;
@@ -116,6 +146,7 @@ _GdipSetSmoothingMode __GdipSetSmoothingMode;
 _GdipSetInterpolationMode __GdipSetInterpolationMode;
 _GdipDrawImageRectI __GdipDrawImageRectI;
 _GdipDisposeImage __GdipDisposeImage;
+_GdipDeleteGraphics __GdipDeleteGraphics;
 _GdiplusShutdown __GdiplusShutdown;
 
 _GdiplusStartup __GdiplusStartup;
@@ -132,6 +163,7 @@ void *GdiPlusToken = NULL;
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #endif
 
+void GdiPlusFlat_Release();
 void GdiPlusFlat_Init()
 {
 	INITCOMMONCONTROLSEX icex;		// declare an INITCOMMONCONTROLSEX Structure
@@ -140,10 +172,11 @@ void GdiPlusFlat_Init()
 	BOOL _ok = InitCommonControlsEx(&icex);
 
 	char input[24] = { 0 };
+	GdiPlusFlat_Release();
 	_gdip = LoadLibraryExW(L"Gdiplus.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
 	if (_gdip == NULL) { return; }
 	_shm = LoadLibraryExW(L"Shlwapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-	if (_shm == NULL) { FreeLibrary(_gdip); _gdip = NULL; return; }
+	if (_shm == NULL) { GdiPlusFlat_Release(); return; }
 
 	__GdipCreateBitmapFromStream = (_GdipCreateBitmapFromStream)GetProcAddress(_gdip, (LPCSTR)"GdipCreateBitmapFromStream");
 	__GdiplusStartup = (_GdiplusStartup)GetProcAddress(_gdip, (LPCSTR)"GdiplusStartup");
@@ -160,15 +193,41 @@ void GdiPlusFlat_Init()
 	__GdipDrawImageRectI = (_GdipDrawImageRectI)GetProcAddress(_gdip, (LPCSTR)"GdipDrawImageRectI");
 	__GdipDisposeImage = (_GdipDisposeImage)GetProcAddress(_gdip, (LPCSTR)"GdipDisposeImage");
 	__GdiplusShutdown = (_GdiplusShutdown)GetProcAddress(_gdip, (LPCSTR)"GdiplusShutdown");
+	__GdipDeleteGraphics = (_GdipDeleteGraphics)GetProcAddress(_gdip, (LPCSTR)"GdipDeleteGraphics");
+	if (__GdipCreateBitmapFromStream == NULL || __GdiplusStartup == NULL || __SHCreateMemStream2 == NULL ||
+		__GdipCreateHBITMAPFromBitmap == NULL || __GdipGetImagePixelFormat == NULL || __GdipCreateBitmapFromScan0 == NULL ||
+		__GdipGetImageHorizontalResolution == NULL || __GdipGetImageVerticalResolution == NULL || __GdipBitmapSetResolution == NULL ||
+		__GdipGetImageGraphicsContext == NULL || __GdipSetSmoothingMode == NULL || __GdipSetInterpolationMode == NULL ||
+		__GdipDrawImageRectI == NULL || __GdipDisposeImage == NULL || __GdiplusShutdown == NULL || __GdipDeleteGraphics == NULL)
+	{
+		GdiPlusFlat_Release();
+		return;
+	}
 
 	((uint32_t*)input)[0] = 1;
-	__GdiplusStartup(&GdiPlusToken, input, NULL);
+	if (__GdiplusStartup(&GdiPlusToken, input, NULL) != 0) { GdiPlusFlat_Release(); }
 }
 void GdiPlusFlat_Release()
 {
 	if (GdiPlusToken != NULL) { __GdiplusShutdown(GdiPlusToken); GdiPlusToken = NULL; }
 	if (_gdip != NULL) { FreeLibrary(_gdip); _gdip = NULL; }
 	if (_shm != NULL) { FreeLibrary(_shm); _shm = NULL; }
+	__GdipCreateBitmapFromStream = NULL;
+	__GdiplusStartup = NULL;
+	__SHCreateMemStream2 = NULL;
+	__GdipCreateHBITMAPFromBitmap = NULL;
+	__GdipGetImagePixelFormat = NULL;
+	__GdipCreateBitmapFromScan0 = NULL;
+	__GdipGetImageHorizontalResolution = NULL;
+	__GdipGetImageVerticalResolution = NULL;
+	__GdipBitmapSetResolution = NULL;
+	__GdipGetImageGraphicsContext = NULL;
+	__GdipSetSmoothingMode = NULL;
+	__GdipSetInterpolationMode = NULL;
+	__GdipDrawImageRectI = NULL;
+	__GdipDisposeImage = NULL;
+	__GdipDeleteGraphics = NULL;
+	__GdiplusShutdown = NULL;
 }
 
 BOOL IsAdmin()
@@ -201,6 +260,82 @@ BOOL RunAsAdmin(char* args, int isAdmin)
 	return FALSE;
 }
 
+/* The SCM and console threads only latch requests; the chain thread owns stopping. */
+static void Service_Report(DWORD state, DWORD error)
+{
+	serviceStatus.dwCheckPoint = (state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING) ?
+		(serviceStatus.dwCurrentState == state ? serviceStatus.dwCheckPoint + 1 : 1) : 0;
+	serviceStatus.dwCurrentState = state;
+	serviceStatus.dwWin32ExitCode = error;
+	serviceStatus.dwControlsAccepted = state == SERVICE_RUNNING ?
+		(SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT | SERVICE_ACCEPT_SESSIONCHANGE) : 0;
+	serviceStatus.dwWaitHint = serviceStatus.dwCheckPoint != 0 ? 30000 : 0;
+	if (serviceStatusHandle != 0) { SetServiceStatus(serviceStatusHandle, &serviceStatus); }
+}
+
+static void Service_RequestStop(void)
+{
+	AcquireSRWLockExclusive(&serviceLock);
+	serviceStopRequested = 1;
+	if (serviceStatusHandle != 0 && serviceStatus.dwCurrentState != SERVICE_STOPPED)
+	{
+		Service_Report(SERVICE_STOP_PENDING, NO_ERROR);
+	}
+	ReleaseSRWLockExclusive(&serviceLock);
+}
+
+static void Service_StopPoll(void *object)
+{
+	MeshAgentHostContainer *current;
+	int stop;
+	AcquireSRWLockExclusive(&serviceLock);
+	current = *(MeshAgentHostContainer**)object;
+	stop = serviceStopRequested;
+	if (!stop && serviceStatusHandle != 0 && serviceStatus.dwCurrentState == SERVICE_START_PENDING)
+	{
+		Service_Report(SERVICE_START_PENDING, NO_ERROR);
+	}
+	ReleaseSRWLockExclusive(&serviceLock);
+	if (stop) { MeshAgent_Stop(current); }
+	else { ILibLifeTime_AddEx(ILibGetBaseTimer(current->chain), object, 100, Service_StopPoll, NULL); }
+}
+
+static void Service_Ready(MeshAgentHostContainer *current)
+{
+	int stop;
+	AcquireSRWLockExclusive(&serviceLock);
+	serviceInitialized = 1;
+	stop = serviceStopRequested;
+	if (!stop) { Service_Report(SERVICE_RUNNING, NO_ERROR); }
+	ReleaseSRWLockExclusive(&serviceLock);
+	if (stop) { MeshAgent_Stop(current); }
+}
+
+static MeshAgentHostContainer *Service_CreateAgent(MeshCommand_AuthInfo_CapabilitiesMask capabilities)
+{
+	MeshAgentHostContainer *current = MeshAgent_Create(capabilities);
+	AcquireSRWLockExclusive(&serviceLock);
+	agent = current;
+	serviceStopTimer = current;
+	ReleaseSRWLockExclusive(&serviceLock);
+	if (current != NULL)
+	{
+		ILibLifeTime_AddEx(ILibGetBaseTimer(current->chain), &serviceStopTimer, 0, Service_StopPoll, NULL);
+	}
+	return current;
+}
+
+static void Service_DestroyAgent(void)
+{
+	MeshAgentHostContainer *current;
+	AcquireSRWLockExclusive(&serviceLock);
+	current = agent;
+	agent = NULL;
+	serviceStopTimer = NULL;
+	ReleaseSRWLockExclusive(&serviceLock);
+	if (current != NULL) { MeshAgent_Destroy(current); }
+}
+
 DWORD WINAPI ServiceControlHandler(DWORD controlCode, DWORD eventType, void *eventData, void* eventContext)
 {
 	switch (controlCode)
@@ -209,9 +344,7 @@ DWORD WINAPI ServiceControlHandler(DWORD controlCode, DWORD eventType, void *eve
 		break;
 	case SERVICE_CONTROL_SHUTDOWN:
 	case SERVICE_CONTROL_STOP:
-		serviceStatus.dwCurrentState = SERVICE_STOP_PENDING;
-		SetServiceStatus(serviceStatusHandle, &serviceStatus);
-		if (agent != NULL) { MeshAgent_Stop(agent); }
+		Service_RequestStop();
 		return(0);
 	case SERVICE_CONTROL_POWEREVENT:
 		switch (eventType)
@@ -229,10 +362,13 @@ DWORD WINAPI ServiceControlHandler(DWORD controlCode, DWORD eventType, void *eve
 		}
 		break;
 	case SERVICE_CONTROL_SESSIONCHANGE:
+		AcquireSRWLockExclusive(&serviceLock);
 		if (agent == NULL)
 		{
+			ReleaseSRWLockExclusive(&serviceLock);
 			break; // If there isn't an agent, no point in doing anything, cuz nobody will hear us
 		}
+		ReleaseSRWLockExclusive(&serviceLock);
 
 		switch (eventType)
 		{
@@ -262,7 +398,9 @@ DWORD WINAPI ServiceControlHandler(DWORD controlCode, DWORD eventType, void *eve
 		break;
 	}
 
-	SetServiceStatus(serviceStatusHandle, &serviceStatus);
+	AcquireSRWLockExclusive(&serviceLock);
+	if (serviceStatusHandle != 0) { SetServiceStatus(serviceStatusHandle, &serviceStatus); }
+	ReleaseSRWLockExclusive(&serviceLock);
 	return(0);
 }
 
@@ -270,63 +408,63 @@ DWORD WINAPI ServiceControlHandler(DWORD controlCode, DWORD eventType, void *eve
 void WINAPI ServiceMain(DWORD argc, LPTSTR *argv)
 {
 	ILib_DumpEnabledContext winException;
-	size_t len = 0;
-	WCHAR str[_MAX_PATH];
-
+	MeshAgentHostContainer *current = NULL;
+	DWORD error = NO_ERROR;
+	SERVICE_STATUS_HANDLE registered;
+	HRESULT comResult;
 
 	UNREFERENCED_PARAMETER(argc);
 	UNREFERENCED_PARAMETER(argv);
 
 	// Initialise service status
-	serviceStatus.dwServiceType = SERVICE_WIN32;
-	serviceStatus.dwCurrentState = SERVICE_STOPPED;
-	serviceStatus.dwControlsAccepted = 0;
-	serviceStatus.dwWin32ExitCode = NO_ERROR;
-	serviceStatus.dwServiceSpecificExitCode = NO_ERROR;
-	serviceStatus.dwCheckPoint = 0;
-	serviceStatus.dwWaitHint = 0;
-	serviceStatusHandle = RegisterServiceCtrlHandlerExA(serviceName, (LPHANDLER_FUNCTION_EX)ServiceControlHandler, NULL);
+	AcquireSRWLockExclusive(&serviceLock);
+	memset(&serviceStatus, 0, sizeof(serviceStatus));
+	serviceStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+	serviceStatus.dwCurrentState = SERVICE_START_PENDING;
+	ReleaseSRWLockExclusive(&serviceLock);
+	registered = RegisterServiceCtrlHandlerExA(serviceName, (LPHANDLER_FUNCTION_EX)ServiceControlHandler, NULL);
+	if (registered == 0) { return; }
 
-	if (serviceStatusHandle)
+	// Service is starting
+	AcquireSRWLockExclusive(&serviceLock);
+	serviceStatusHandle = registered;
+	Service_Report(serviceStopRequested ? SERVICE_STOP_PENDING : SERVICE_START_PENDING, NO_ERROR);
+	ReleaseSRWLockExclusive(&serviceLock);
+
+	// Run the mesh agent
+	comResult = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+	__try
 	{
-		// Service is starting
-		serviceStatus.dwCurrentState = SERVICE_START_PENDING;
-		SetServiceStatus(serviceStatusHandle, &serviceStatus);
-
-		// Service running
-		serviceStatus.dwControlsAccepted |= (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT | SERVICE_ACCEPT_SESSIONCHANGE);
-		serviceStatus.dwCurrentState = SERVICE_RUNNING;
-		SetServiceStatus(serviceStatusHandle, &serviceStatus);
-
-		// Get our own executable name
-		GetModuleFileNameW(NULL, str, _MAX_PATH);
-
-
-		// Run the mesh agent
-		CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-
-		__try
+		current = Service_CreateAgent(0);
+		if (current == NULL) { error = ERROR_NOT_ENOUGH_MEMORY; }
+		else
 		{
-			agent = MeshAgent_Create(0);
-			agent->serviceReserved = 1;
-			MeshAgent_Start(agent, g_serviceArgc, g_serviceArgv);
-			agent = NULL;
+			current->serviceReserved = 1;
+			current->serviceReady = Service_Ready;
+			MeshAgent_Start(current, g_serviceArgc, g_serviceArgv);
+			AcquireSRWLockExclusive(&serviceLock);
+			if (current->exitCode != 0) { error = (DWORD)current->exitCode; }
+			else if (!serviceInitialized && !serviceStopRequested) { error = ERROR_SERVICE_NOT_ACTIVE; }
+			ReleaseSRWLockExclusive(&serviceLock);
 		}
-		__except (ILib_WindowsExceptionFilterEx(GetExceptionCode(), GetExceptionInformation(), &winException))
-		{
-			ILib_WindowsExceptionDebugEx(&winException);
-		}
-		CoUninitialize();
-
-		// Service was stopped
-		serviceStatus.dwCurrentState = SERVICE_STOP_PENDING;
-		SetServiceStatus(serviceStatusHandle, &serviceStatus);
-
-		// Service is now stopped
-		serviceStatus.dwControlsAccepted &= ~(SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN);
-		serviceStatus.dwCurrentState = SERVICE_STOPPED;
-		SetServiceStatus(serviceStatusHandle, &serviceStatus);
 	}
+	__except (ILib_WindowsExceptionFilterEx(GetExceptionCode(), GetExceptionInformation(), &winException))
+	{
+		error = GetExceptionCode();
+		ILib_WindowsExceptionDebugEx(&winException);
+	}
+
+	// Service was stopped
+	AcquireSRWLockExclusive(&serviceLock);
+	Service_Report(SERVICE_STOP_PENDING, error);
+	ReleaseSRWLockExclusive(&serviceLock);
+	Service_DestroyAgent();
+	if (SUCCEEDED(comResult)) { CoUninitialize(); }
+
+	// Service is now stopped
+	AcquireSRWLockExclusive(&serviceLock);
+	Service_Report(SERVICE_STOPPED, error);
+	ReleaseSRWLockExclusive(&serviceLock);
 }
 
 int RunService(int argc, char* argv[])
@@ -405,7 +543,7 @@ BOOL CtrlHandler(DWORD fdwCtrlType)
 	case CTRL_C_EVENT:
 	case CTRL_BREAK_EVENT:
 	{
-		if (agent != NULL) { MeshAgent_Stop(agent); }
+		Service_RequestStop();
 		return TRUE;
 	}
 	default:
@@ -564,15 +702,15 @@ int wmain(int argc, char* wargv[])
 		integratedJavaScriptLen = (int)sizeof(script) - 1;
 	}
 
-	if (argc > 2 && strcasecmp(argv[1], "-faddr") == 0)
+	if (argc > 1 && strcasecmp(argv[1], "-faddr") == 0)
 	{
-#ifdef WIN64
-		uint64_t addrOffset = 0;
-		sscanf_s(argv[2] + 2, "%016llx", &addrOffset);
-#else
-		uint32_t addrOffset = 0;
-		sscanf_s(argv[2] + 2, "%x", &addrOffset);
-#endif
+		uint64_t addrOffset;
+		if (argc != 3 || !Service_ParseAddress(argv[2], &addrOffset))
+		{
+			fprintf(stderr, "Usage: -faddr 0x<hex-address>\n");
+			wmain_free(argv);
+			return 1;
+		}
 		ILibChain_DebugOffset(ILibScratchPad, sizeof(ILibScratchPad), (uint64_t)addrOffset);
 		printf("%s", ILibScratchPad);
 		wmain_free(argv);
@@ -793,23 +931,22 @@ int wmain(int argc, char* wargv[])
 		{
 			int capabilities = 0;
 			if (argc > 1 && ((strcasecmp(argv[1], "connect") == 0))) { capabilities = MeshCommand_AuthInfo_CapabilitiesMask_TEMPORARY; }
-			agent = MeshAgent_Create(capabilities);
+			if (Service_CreateAgent(capabilities) == NULL) { wmain_free(argv); return ERROR_NOT_ENOUGH_MEMORY; }
 			agent->meshCoreCtx_embeddedScript = integratedJavaScript;
 			agent->meshCoreCtx_embeddedScriptLen = integratedJavaScriptLen;
 			if (integratedJavaScript != NULL || (argc > 1 && (strcasecmp(argv[1], "run") == 0 || strcasecmp(argv[1], "connect") == 0))) { agent->runningAsConsole = 1; }
 			MeshAgent_Start(agent, argc, argv);
 			retCode = agent->exitCode;
-			MeshAgent_Destroy(agent);
-			agent = NULL;
 		}
 		__except (ILib_WindowsExceptionFilterEx(GetExceptionCode(), GetExceptionInformation(), &winException))
 		{
 			ILib_WindowsExceptionDebugEx(&winException);
 		}
+		Service_DestroyAgent();
 		wmain_free(argv);
 		return(retCode);
 	}
-	else if (argc > 1 && memcmp(argv[1], "-update:", 8) == 0)
+	else if (argc > 1 && Service_IsUpdate(argv[1]))
 	{
 		char *update = ILibMemory_Allocate(1024, 0, NULL, NULL);
 		int updateLen;
@@ -836,18 +973,17 @@ int wmain(int argc, char* wargv[])
 
 		__try
 		{
-			agent = MeshAgent_Create(0);
+			if (Service_CreateAgent(0) == NULL) { wmain_free(argv); return ERROR_NOT_ENOUGH_MEMORY; }
 			agent->meshCoreCtx_embeddedScript = update;
 			agent->meshCoreCtx_embeddedScriptLen = updateLen;
 			MeshAgent_Start(agent, argc, argv);
 			retCode = agent->exitCode;
-			MeshAgent_Destroy(agent);
-			agent = NULL;
 		}
 		__except (ILib_WindowsExceptionFilterEx(GetExceptionCode(), GetExceptionInformation(), &winException))
 		{
 			ILib_WindowsExceptionDebugEx(&winException);
 		}
+		Service_DestroyAgent();
 		wmain_free(argv);
 		return(retCode);
 	}
@@ -873,16 +1009,15 @@ int wmain(int argc, char* wargv[])
 
 				__try
 				{
-					agent = MeshAgent_Create(0);
+					if (Service_CreateAgent(0) == NULL) { wmain_free(argv); return ERROR_NOT_ENOUGH_MEMORY; }
 					agent->runningAsConsole = 1;
 					MeshAgent_Start(agent, argc, argv);
-					MeshAgent_Destroy(agent);
-					agent = NULL;
 				}
 				__except (ILib_WindowsExceptionFilterEx(GetExceptionCode(), GetExceptionInformation(), &winException))
 				{
 					ILib_WindowsExceptionDebugEx(&winException);
 				}
+				Service_DestroyAgent();
 			}
 			else
 			{
@@ -1117,36 +1252,69 @@ WCHAR *Dialog_GetTranslation(void *ctx, char *property)
 	return(ret);
 }
 
+static const char *Dialog_DisplayIdentifier(const char *source, int skipPrefix, char display[256])
+{
+	size_t length;
+	if (source == NULL) { return "(None)"; }
+	length = strnlen_s(source, 255);
+	if (length > 50)
+	{
+		source += skipPrefix;
+		length = 42;
+	}
+	memcpy(display, source, length);
+	display[length] = 0;
+	return display;
+}
+
+static const WCHAR *Dialog_ButtonLabel(const WCHAR *translated, const WCHAR *fallback)
+{
+	return translated != NULL && translated[0] != 0 ? translated : fallback;
+}
+
 WCHAR closeButtonText[255] = { 0 };
 int closeButtonTextSet = 0;
 
 HBITMAP GetScaledImage(char *raw, size_t rawLen, int w, int h)
 {
-	size_t newLen = ILibBase64DecodeLength(rawLen);
-	char *decoded = (char*)ILibMemory_SmartAllocate(newLen);
-	newLen = ILibBase64Decode(raw, (int)rawLen, (unsigned char**)&decoded);
-
-	IStream *instream = __SHCreateMemStream2(decoded, (uint32_t)newLen);
-	void *bm = NULL;
-	void *g = NULL;
-	void *nb = NULL;
-	HBITMAP hbm;
+	size_t newLen;
+	char *decoded = NULL;
+	IStream *instream = NULL;
+	void *bm = NULL, *g = NULL, *nb = NULL;
+	HBITMAP hbm = NULL;
 	int format;
 	float REAL_w, REAL_h;
-	int s = __GdipCreateBitmapFromStream((void*)instream, &bm);
-	s = __GdipGetImagePixelFormat(bm, &format);
-	s = __GdipCreateBitmapFromScan0(w, h, 0, format, NULL, &nb);
-	s = __GdipGetImageHorizontalResolution(bm, &REAL_w);
-	s = __GdipGetImageVerticalResolution(bm, &REAL_h);
-	s = __GdipBitmapSetResolution(nb, REAL_w, REAL_h);
-	s = __GdipGetImageGraphicsContext(nb, &g);
-	s = __GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-	s = __GdipSetInterpolationMode(g, InterpolationModeBicubic);
-	s = __GdipDrawImageRectI(g, bm, 0, 0, w, h);
-	s = __GdipCreateHBITMAPFromBitmap(nb, &hbm, GDIP_RGB(gBKCOLOR));
-	s = __GdipDisposeImage(bm);
+	if (GdiPlusToken == NULL || raw == NULL || rawLen == 0 || rawLen > INT_MAX || w <= 0 || h <= 0) { return NULL; }
+	newLen = ILibBase64DecodeLength(rawLen);
+	decoded = (char*)ILibMemory_SmartAllocate(newLen);
+	if (decoded == NULL) { return NULL; }
+	newLen = ILibBase64Decode(raw, (int)rawLen, (unsigned char**)&decoded);
+	if (newLen == 0) { goto cleanup; }
+	instream = __SHCreateMemStream2(decoded, (uint32_t)newLen);
+	if (instream == NULL) { goto cleanup; }
+	if (__GdipCreateBitmapFromStream((void*)instream, &bm) != 0 || bm == NULL) { goto cleanup; }
+	if (__GdipGetImagePixelFormat(bm, &format) != 0) { goto cleanup; }
+	// GDI+ cannot draw into an indexed bitmap; use PixelFormat32bppARGB for palette images.
+	if ((format & 0x00010000) != 0) { format = 0x0026200A; }
+	if (__GdipCreateBitmapFromScan0(w, h, 0, format, NULL, &nb) != 0 || nb == NULL) { goto cleanup; }
+	if (__GdipGetImageHorizontalResolution(bm, &REAL_w) != 0) { goto cleanup; }
+	if (__GdipGetImageVerticalResolution(bm, &REAL_h) != 0) { goto cleanup; }
+	if (__GdipBitmapSetResolution(nb, REAL_w, REAL_h) != 0) { goto cleanup; }
+	if (__GdipGetImageGraphicsContext(nb, &g) != 0 || g == NULL) { goto cleanup; }
+	if (__GdipSetSmoothingMode(g, SmoothingModeAntiAlias) != 0) { goto cleanup; }
+	if (__GdipSetInterpolationMode(g, InterpolationModeBicubic) != 0) { goto cleanup; }
+	if (__GdipDrawImageRectI(g, bm, 0, 0, w, h) != 0) { goto cleanup; }
+	if (__GdipCreateHBITMAPFromBitmap(nb, &hbm, GDIP_RGB(gBKCOLOR)) != 0)
+	{
+		if (hbm != NULL) { DeleteObject(hbm); hbm = NULL; }
+	}
+cleanup:
+	if (g != NULL) { __GdipDeleteGraphics(g); }
+	if (nb != NULL) { __GdipDisposeImage(nb); }
+	if (bm != NULL) { __GdipDisposeImage(bm); }
+	if (instream != NULL) { instream->lpVtbl->Release(instream); }
 	ILibMemory_Free(decoded);
-	return(hbm);
+	return hbm;
 }
 
 // Message handler for dialog box.
@@ -1296,13 +1464,12 @@ INT_PTR CALLBACK DialogHandler(HWND hDlg, UINT message, WPARAM wParam, LPARAM lP
 
 			// Set text in the dialog box
 			if (installFlags != NULL) { installFlagsInt = ILib_atoi2_int32(installFlags, 255); }
-			if (strnlen_s(meshid, 255) > 50) { meshid += 2; meshid[42] = 0; }
-			if (strnlen_s(serverid, 255) > 50) { serverid[42] = 0; }
+			char meshDisplay[256], serverDisplay[256];
 			if (displayName != NULL) { SetWindowTextW(hDlg, ILibUTF8ToWide(displayName, -1)); }
 			SetWindowTextW(GetDlgItem(hDlg, IDC_POLICYTEXT), ILibUTF8ToWide((meshname != NULL) ? (char*)meshname : "(None)", -1));
-			SetWindowTextA(GetDlgItem(hDlg, IDC_HASHTEXT), (meshid != NULL) ? meshid : "(None)");
+			SetWindowTextA(GetDlgItem(hDlg, IDC_HASHTEXT), Dialog_DisplayIdentifier(meshid, 2, meshDisplay));
 			SetWindowTextW(GetDlgItem(hDlg, IDC_SERVERLOCATION), ILibUTF8ToWide((serverurl != NULL) ? serverurl : "(None)", -1));
-			SetWindowTextA(GetDlgItem(hDlg, IDC_SERVERID), (serverid != NULL) ? serverid : "(None)");
+			SetWindowTextA(GetDlgItem(hDlg, IDC_SERVERID), Dialog_DisplayIdentifier(serverid, 0, serverDisplay));
 			if (meshid == NULL) { EnableWindow(GetDlgItem(hDlg, IDC_CONNECTBUTTON), FALSE); }
 			if ((installFlagsInt & 3) == 1) {
 				// Temporary Agent Only
@@ -1335,7 +1502,7 @@ INT_PTR CALLBACK DialogHandler(HWND hDlg, UINT message, WPARAM wParam, LPARAM lP
 
 		// Get the current service running state
 		int r = GetServiceState(meshServiceName != NULL ? meshServiceName : serviceFile);
-		SetWindowTextW(GetDlgItem(hDlg, IDC_INSTALLBUTTON), update_buttontext);
+		SetWindowTextW(GetDlgItem(hDlg, IDC_INSTALLBUTTON), Dialog_ButtonLabel(update_buttontext, L"Install / Update"));
 
 		switch (r)
 		{
@@ -1345,7 +1512,7 @@ INT_PTR CALLBACK DialogHandler(HWND hDlg, UINT message, WPARAM wParam, LPARAM lP
 		case 0:
 		case 100: // Not installed
 			SetWindowTextW(GetDlgItem(hDlg, IDC_STATUSTEXT), state_notinstalled);
-			SetWindowTextW(GetDlgItem(hDlg, IDC_INSTALLBUTTON), install_buttontext);
+			SetWindowTextW(GetDlgItem(hDlg, IDC_INSTALLBUTTON), Dialog_ButtonLabel(install_buttontext, L"Install"));
 			hiddenButtons |= 2; // Uninstall buttons is hidden
 			ShowWindow(GetDlgItem(hDlg, IDC_UNINSTALLBUTTON), SW_HIDE);
 			break;
@@ -1516,12 +1683,11 @@ INT_PTR CALLBACK DialogHandler2(HWND hDlg, UINT message, WPARAM wParam, LPARAM l
 			}
 
 			// Set text in the dialog box
-			if (strnlen_s(meshid, 255) > 50) { meshid += 2; meshid[42] = 0; }
-			if (strnlen_s(serverid, 255) > 50) { serverid[42] = 0; }
+			char meshDisplay[256], serverDisplay[256];
 			if (displayName != NULL) { SetWindowTextW(hDlg, ILibUTF8ToWide(displayName, -1)); }
-			SetWindowTextA(GetDlgItem(hDlg, IDC_HASHTEXT), (meshid != NULL) ? meshid : "(None)");
+			SetWindowTextA(GetDlgItem(hDlg, IDC_HASHTEXT), Dialog_DisplayIdentifier(meshid, 2, meshDisplay));
 			SetWindowTextW(GetDlgItem(hDlg, IDC_SERVERLOCATION), ILibUTF8ToWide((serverurl != NULL) ? serverurl : "(None)", -1));
-			SetWindowTextA(GetDlgItem(hDlg, IDC_SERVERID), (serverid != NULL) ? serverid : "(None)");
+			SetWindowTextA(GetDlgItem(hDlg, IDC_SERVERID), Dialog_DisplayIdentifier(serverid, 0, serverDisplay));
 			SetWindowTextW(GetDlgItem(hDlg, IDC_SERVERLOCATION), ILibUTF8ToWide((serverurl != NULL) ? serverurl : "(None)", -1));
 			SetWindowTextW(GetDlgItem(hDlg, IDC_POLICYTEXT), ILibUTF8ToWide((meshname != NULL) ? meshname : "(None)", -1));
 			SetWindowTextW(GetDlgItem(hDlg, IDC_VERSIONTEXT), ILibUTF8ToWide(SOURCE_COMMIT_DATE, -1));

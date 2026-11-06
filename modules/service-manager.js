@@ -16,6 +16,76 @@ limitations under the License.
 var promise = require('promise');
 var systemd_escape = null;
 
+// Use a detached native process: child_process finalizers must not own the restart helper.
+function spawnServiceHelper(GM, kernel, script, deletePath)
+{
+    kernel.CreateMethod('CreateProcessW');
+    kernel.CreateMethod('CloseHandle');
+    var startup = GM.CreateVariable(GM.PointerSize == 8 ? 104 : 68);
+    startup.toBuffer().writeUInt32LE(startup._size, 0);
+    var info = GM.CreateVariable(GM.PointerSize * 2 + 8);
+    var executable = process.execPath, environment = 0, flags = 0x208;
+    var command;
+    if (deletePath != null)
+    {
+        // A Duktape helper would lock the very executable it must delete. Delayed expansion keeps the path out of shell syntax.
+        executable = process.env.windir + '\\system32\\cmd.exe';
+        command = '"' + executable + '" /D /E:ON /V:ON /C for /L %i in (1,1,30) do @if exist "!MESH_SERVICE_DELETE!" ("!SystemRoot!\\system32\\ping.exe" -n 2 127.0.0.1 >nul & del /F /Q "!MESH_SERVICE_DELETE!" >nul 2>&1)';
+        environment = GM.CreateVariable('MESH_SERVICE_DELETE=' + deletePath + '\0SystemRoot=' + process.env.windir + '\0\0', { wide: true });
+        // cmd's FOR loop needs a hidden console rather than DETACHED_PROCESS.
+        flags = 0x08000600;
+    }
+    else
+    {
+        command = '"' + executable + '" -b64exec ' + Buffer.from(script).toString('base64');
+    }
+    if (kernel.CreateProcessW(GM.CreateVariable(executable, { wide: true }),
+        GM.CreateVariable(command, { wide: true }), 0, 0, 0, flags, environment,
+        deletePath != null ? GM.CreateVariable(process.env.windir, { wide: true }) : 0, startup, info).Val == 0)
+    {
+        throw ('Service helper failed with error: ' + kernel.GetLastError().Val);
+    }
+    kernel.CloseHandle(info.Deref(0, GM.PointerSize).Deref());
+    kernel.CloseHandle(info.Deref(GM.PointerSize, GM.PointerSize).Deref());
+}
+
+// Duktape does not preserve function source in Function.prototype.toString().
+var restartServiceHelper = [
+    'function(name) {',
+    'var service, timer, finished = false, deadline = Date.now() + 15000;',
+    'function finish(error) {',
+    '    if (finished) { return; }',
+    '    finished = true;',
+    '    if (timer) { clearTimeout(timer); timer = null; }',
+    '    if (service) { service.close(); }',
+    '    if (error) { console.log(String(error)); }',
+    '    process._exit(error ? 1 : 0);',
+    '}',
+    'function running() {',
+    '    timer = null;',
+    '    try {',
+    '        var status = service.status;',
+    '        if (status.state == "RUNNING") { finish(); return; }',
+    '        if (status.state == "UNKNOWN" || Date.now() >= deadline) { throw ("Restart wait failed: " + status.state); }',
+    '        timer = setTimeout(running, 250);',
+    '    } catch (e) { finish(e); }',
+    '}',
+    'try {',
+    '    service = require("service-manager").manager.getService(name);',
+    '    timer = setTimeout(function () { timer = null; finish("Restart stop timeout"); }, 15000);',
+    '    service.stop().then(function () {',
+    '        if (finished) { return; }',
+    '        clearTimeout(timer); timer = null;',
+    '        try {',
+    '            if (service.status.state != "STOPPED") { throw ("Restart requires STOPPED"); }',
+    '            service.start();',
+    '            deadline = Date.now() + 15000;',
+    '            running();',
+    '        } catch (e) { finish(e); }',
+    '    }, finish);',
+    '} catch (e) { finish(e); }',
+    '}'
+].join('\n');
 function failureActionToInteger(action)
 {
     var ret;
@@ -856,7 +926,7 @@ function serviceManager()
                             }
                             else
                             {
-                                return ({ state: 'UNKNOWN' });
+                                return ({ state: 'UNKNOWN', error: this._proxy2.GetLastError().Val });
                             }
                         }
                     });
@@ -953,51 +1023,44 @@ function serviceManager()
 
                     retVal._stopEx = function(s, p)
                     {
-                        var current = s.status.state;
-                        var pid = s.status.pid;
-
-                        switch (current)
+                        if (p._settled) { return; }
+                        // Duktape has already removed a timer before invoking its callback.
+                        p.timer = null;
+                        function settle(error, value)
                         {
-                            case 'STOPPED':
-                                p._res('STOPPED');
-                                break;
-                            case 'STOP_PENDING':
-                                p._elapsedTime = Date.now() - p._startTime;
-                                if (p._elapsedTime < 10000)
-                                {
-                                    p.timer = setTimeout(s._stopEx, p._waitTime, s, p);
-                                }
-                                else
-                                {
-                                    if (pid > 0)
-                                    {
-                                        process.kill(pid);
-                                        p._res('STOPPED/KILLED');
-                                    }
-                                    else
-                                    {
-                                        p._rej('timeout waiting for service to stop');
-                                    }
-                                }
-                                break;
-                            default:
-                                if (pid > 0)
-                                {
-
-                                }
-                                else
-                                {
-                                    p._rej('Unexpected state: ' + current);
-                                }
-                                break;
+                            p._settled = true;
+                            if (error) { p._rej(error); } else { p._res(value); }
                         }
+                        try
+                        {
+                            var status = s.status;
+                            var current = status.state, pid = status.pid;
+                            p._elapsedTime = Date.now() - p._startTime;
+                            if (current == 'STOPPED') { settle(null, p._killed ? 'STOPPED/KILLED' : 'STOPPED'); return; }
+                            if (current == 'UNKNOWN' || !(pid > 0)) { settle('Unexpected state: ' + current + (status.error == null ? '' : ', error: ' + status.error)); return; }
+                            if (p._elapsedTime >= 10000)
+                            {
+                                if (current == 'STOP_PENDING' && !p._killed)
+                                {
+                                    process.kill(pid);
+                                    p._killed = true;
+                                }
+                                else if (!p._killed || p._elapsedTime >= 12000)
+                                {
+                                    settle('timeout waiting for service to stop: ' + current);
+                                    return;
+                                }
+                            }
+                            p.timer = setTimeout(s._stopEx, Math.min(p._waitTime, p._killed ? 250 : 10000 - p._elapsedTime), s, p);
+                        }
+                        catch (e) { settle(e); }
                     }
 
                     retVal.stop = function ()
                     {
                         var ret = new promise(function (a, r) { this._res = a; this._rej = r; });
                         var status = this.status;
-                        var pid = this.status.pid;
+                        var pid = status.pid;
                         if(status.state == 'RUNNING')
                         {
                             // Stop Service
@@ -1020,8 +1083,9 @@ function serviceManager()
                         }
                         else if (status.state == 'STOP_PENDING' && pid > 0)
                         {
-                            process.kill(pid);
-                            ret._res('STOPPED/KILLED');
+                            ret._startTime = Date.now() - 10000;
+                            ret._waitTime = 500;
+                            this._stopEx(this, ret);
                         }
                         else
                         {
@@ -1034,9 +1098,9 @@ function serviceManager()
                         if (this.status.state == 'STOPPED')
                         {
                             var success = this._proxy.StartServiceA(this._service, 0, 0);
-                            if (success == 0)
+                            if (success.Val == 0)
                             {
-                                throw (this.name + '.start() failed');
+                                throw (this.name + '.start() failed with error: ' + this._proxy2.GetLastError().Val);
                             }
                         }
                         else
@@ -1049,8 +1113,9 @@ function serviceManager()
                         if (this.isMe())
                         {
                             // In order to restart ourselves on Windows, we must spawn a detached child process, becuase we need to call start, once we are stopped
-                            require('child_process')._execve(process.env['windir'] + '\\system32\\cmd.exe', ['cmd.exe', '/C net stop "' + this.name + '" & net stop "' + this.name + '"']);
-                    }
+                            spawnServiceHelper(this._GM, this._proxy2,
+                                '(' + restartServiceHelper + ')(' + JSON.stringify(this.name) + ');');
+                        }
                         else
                         {
                             var p = this.stop();
@@ -3195,6 +3260,16 @@ function serviceManager()
 
         if (process.platform == 'win32')
         {
+            if (service.status.state != 'STOPPED')
+            {
+                throw ('Uninstall Service for: ' + name + ', requires STOPPED');
+            }
+            if (this.proxy.DeleteService(service._service).Val == 0)
+            {
+                throw ('Uninstall Service for: ' + name + ', failed with error: ' + this.proxy2.GetLastError().Val);
+            }
+            service.close();
+            service = null;
             if (!options || !options.skipDeleteBinary)
             {
                 try
@@ -3203,16 +3278,9 @@ function serviceManager()
                 }
                 catch (e)
                 {
-                    var child = require('child_process').execFile(process.env['windir'] + '\\system32\\cmd.exe', ['/C CHOICE /C Y /N /D Y /T 10 & del "' + servicePath + '"'], { type: 4, windowsRawCommandLine: true });
+                    spawnServiceHelper(this.GM, this.proxy2, null, servicePath);
                 }
             }
-            if (this.proxy.DeleteService(service._service) == 0)
-            {
-                throw ('Uninstall Service for: ' + name + ', failed with error: ' + this.proxy2.GetLastError());
-            }
-            
-            service.close();
-            service = null;
 
             try
             {
