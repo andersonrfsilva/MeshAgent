@@ -32,10 +32,10 @@ function Wait-For([scriptblock]$test, [string]$description, [int]$seconds = 45) 
 function Service-State { Get-CimInstance Win32_Service -Filter "Name='$name'" }
 function Hash([string]$path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash }
 function Clear-Evidence {
-    foreach ($suffix in @('.update-stage', '.update-backup', '.update.log')) {
+    foreach ($suffix in @('.update-stage', '.update-backup', '.update-worker.exe', '.update.log')) {
         Remove-Item -LiteralPath ($target + $suffix) -Force -ErrorAction SilentlyContinue
     }
-    Remove-Item -LiteralPath ($target + '.update-lock') -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath ($target + '.update-lock') -Recurse -Force -ErrorAction SilentlyContinue
 }
 try {
     Invoke-Fixture 'Unit'
@@ -53,6 +53,51 @@ try {
     Assert ((Hash $target) -eq $oldHash) 'Installed old hash'
 
     $candidate = Join-Path $directory 'MeshService64.update.exe'
+    [IO.File]::WriteAllText($candidate, 'not a PE')
+    Invoke-Fixture 'Reject' $candidate
+    Assert (!(Test-Path -LiteralPath ($target + '.update-lock'))) 'Invalid candidate created a lock'
+    Assert ((Hash $target) -eq $oldHash) 'Invalid candidate changed old hash'
+    Write-Output 'PASS: invalid PE rejected before lock or service stop'
+    Clear-Evidence
+
+    Copy-Item -LiteralPath $NewBuild -Destination $candidate -Force
+    $killer = Start-Job -ArgumentList ($target + '.update-lock\worker.pid') -ScriptBlock {
+        param($pidFile)
+        $deadline = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $deadline) {
+            if (Test-Path -LiteralPath $pidFile) {
+                $worker = [int](Get-Content -LiteralPath $pidFile -Raw)
+                if ($worker -gt 0) { Stop-Process -Id $worker -Force; return 'killed' }
+            }
+            Start-Sleep -Milliseconds 20
+        }
+        throw 'Worker PID not published'
+    }
+    # Start-Job initialization must finish before launching the worker.
+    Start-Sleep -Seconds 2
+    try {
+        Invoke-Fixture 'Killed' $candidate
+        Assert ((Receive-Job -Job $killer -Wait) -eq 'killed') 'Worker was not killed'
+    } finally { Remove-Job -Job $killer -Force }
+    Assert (!(Test-Path -LiteralPath ($target + '.update-lock'))) 'Killed worker left lock'
+    Assert (!(Test-Path -LiteralPath $candidate)) 'Killed worker left candidate'
+    Assert (((Service-State).State -eq 'Running') -and ((Hash $target) -eq $oldHash)) 'Killed worker changed service'
+    Write-Output 'PASS: worker killed after launch; lock reclaimed within timeout; old hash preserved'
+    Clear-Evidence
+
+    Stop-Service -Name $name
+    New-Item -ItemType Directory -Path ($target + '.update-lock') | Out-Null
+    Set-Content -LiteralPath ($target + '.update-lock\worker.pid') -Value '4294967294'
+    Copy-Item -LiteralPath $NewBuild -Destination $candidate -Force
+    Copy-Item -LiteralPath $OldBuild -Destination ($target + '.update-worker.exe')
+    Start-Service -Name $name
+    Wait-For { !(Test-Path -LiteralPath ($target + '.update-lock')) } 'startup stale lock reclaim'
+    Assert (!(Test-Path -LiteralPath $candidate)) 'Startup left stale candidate'
+    Assert (!(Test-Path -LiteralPath ($target + '.update-worker.exe'))) 'Startup left stale worker'
+    Assert ((Get-Content -LiteralPath ($target + '.update.log') -Raw) -match 'reclaimed stale update transaction') 'Missing reclaim diagnostic'
+    Assert ((Hash $target) -eq $oldHash) 'Startup reclaim changed old hash'
+    Write-Output 'PASS: startup reclaimed stale lock, candidate and worker; old hash preserved'
+    Clear-Evidence
     Copy-Item -LiteralPath $NewBuild -Destination $candidate
     $initialPid = (Service-State).ProcessId
     $acl = Get-Acl -LiteralPath $candidate
@@ -116,7 +161,7 @@ try {
         do {
             $counts += @(Get-Process cmd -ErrorAction SilentlyContinue).Count
             $state = Service-State
-            $workers = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $candidate })
+            $workers = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq ($target + '.update-worker.exe') })
             $workerIds += @($workers | ForEach-Object { $_.ProcessId })
             $shells = @(Get-CimInstance Win32_Process -Filter "Name='cmd.exe'") | Select-Object ProcessId,ParentProcessId,CommandLine
             foreach ($shell in $shells) {
@@ -136,7 +181,7 @@ try {
         Assert ((Hash $target) -eq $expectedHash) 'Replacement hash mismatch'
         Assert (!(Test-Path -LiteralPath $candidate)) 'Success candidate not removed'
         Assert $observedLoaded 'Did not observe the loaded worker image'
-        Assert (@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $candidate }).Count -eq 0) 'Worker survived successful cleanup'
+        Wait-For { @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq ($target + '.update-worker.exe') }).Count -eq 0 } 'worker exit'
         Write-Output "CMD_COUNTS=$($counts -join ',') (shared VM; attribution asserted)"
         $events = @(Get-Event -SourceIdentifier 'ma-031-process-start' -ErrorAction SilentlyContinue)
         $tree = @([uint32]$oldPid, [uint32]$state.ProcessId)
@@ -151,6 +196,17 @@ try {
         $watcher = $null
         Clear-Evidence
     }
+    $upstream = 'C:\build\master\Release\MeshService64.exe'
+    $candidate = Join-Path $directory 'MeshService64.update.exe'
+    $expectedHash = Hash $upstream
+    Copy-Item -LiteralPath $upstream -Destination $candidate -Force
+    $oldPid = (Service-State).ProcessId
+    Invoke-Fixture 'Update' $candidate
+    Wait-For { ((Service-State).State -eq 'Running') -and ((Service-State).ProcessId -ne $oldPid) -and !(Test-Path -LiteralPath ($target + '.update-lock')) } 'upstream update'
+    Assert ((Hash $target) -eq $expectedHash) 'Upstream candidate hash mismatch'
+    Assert (!(Test-Path -LiteralPath $candidate)) 'Upstream candidate not consumed'
+    Wait-For { @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq ($target + '.update-worker.exe') }).Count -eq 0 } 'upstream worker exit'
+    Write-Output "PASS: official upstream candidate RUNNING SHA256=$expectedHash; no lock; candidate consumed"
 } finally {
     if ($watcher) {
         Unregister-Event -SourceIdentifier 'ma-031-process-start' -ErrorAction SilentlyContinue

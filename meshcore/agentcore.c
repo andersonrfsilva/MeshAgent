@@ -5741,6 +5741,22 @@ int MeshAgent_AgentMode(MeshAgentHostContainer *agentHost, int paramLen, char **
 			agentHost->meshCoreCtx = ILibDuktape_ScriptContainer_InitializeJavaScriptEngineEx(0, 0, agentHost->chain, NULL, agentHost->masterDb, agentHost->exePath, agentHost->pipeManager, NULL, NULL);
 			ILibDuktape_MeshAgent_Init(agentHost->meshCoreCtx, agentHost->chain, agentHost);
 			ILibDuktape_SetNativeUncaughtExceptionHandler(agentHost->meshCoreCtx, MeshAgent_CoreModule_UncaughtException, agentHost);
+#ifdef WIN32
+			if (agentHost->JSRunningAsService != 0)
+			{
+				if (duk_peval_string(agentHost->meshCoreCtx, "require('windows-service-update').reclaim") == 0)
+				{
+					duk_push_string(agentHost->meshCoreCtx, agentHost->meshServiceName);
+					duk_push_string(agentHost->meshCoreCtx, MeshAgent_MakeAbsolutePathEx(agentHost->exePath, ".update.exe", 0));
+					duk_push_string(agentHost->meshCoreCtx, agentHost->exePath);
+					if (duk_pcall(agentHost->meshCoreCtx, 3) != 0)
+					{
+						ILIBLOGMESSAGEX("SelfUpdate -> reclaim failed: %s", duk_safe_to_string(agentHost->meshCoreCtx, -1));
+					}
+				}
+				duk_pop(agentHost->meshCoreCtx);
+			}
+#endif
 			if ((agentHost->coreDumpEnabled = ILibSimpleDataStore_Get(agentHost->masterDb, "coreDumpEnabled", NULL, 0)) != 0)
 			{
 				duk_eval_string_noresult(agentHost->meshCoreCtx, "process.coreDumpLocation = process.platform=='win32'?(process.execPath.replace('.exe', '.dmp')):(process.execPath + '.dmp');");

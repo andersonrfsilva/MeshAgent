@@ -15,9 +15,11 @@ function failures()
     {
         var target = 'C:\\fixture\\agent.exe', candidate = 'C:\\fixture\\agent.update.exe';
         var transaction = { name: 'fixture', candidate: candidate, target: target, stage: target + '.update-stage',
-            backup: target + '.update-backup', lock: target + '.update-lock', log: target + '.update.log' };
+            backup: target + '.update-backup', lock: target + '.update-lock', log: target + '.update.log',
+            worker: target + '.update-worker.exe' };
         var files = {}, logs = [], timers = [], handles = [], now = 0, exitCode, starts = 0, stops = 0, spawns = 0, serviceCloses = 0;
         files[target] = 'old'; files[candidate] = 'new';
+        files[transaction.lock + '\\go'] = '1';
         function variable(value)
         {
             return { value: value, _size: typeof value == 'number' ? value : 16,
@@ -58,7 +60,7 @@ function failures()
         };
         var mockFs = {
             readFileSync: function (path) { assert(files[path] != null, 'mock read ' + path); return Buffer.from(files[path]); },
-            writeFileSync: function (path, message) { logs.push(message); },
+            writeFileSync: function (path, message) { if (path == transaction.log) { logs.push(message); } else { files[path] = message; } },
             renameSync: function (from, to)
             {
                 if (failure == 'rename' && from == transaction.stage) { throw new Error('injected rename'); }
@@ -91,7 +93,7 @@ function failures()
         assert(exitCode == 1, failure + ': failure exit');
         assert(files[candidate] == 'new', failure + ': candidate retained');
         assert(files[target] == (failure == 'cleanup' ? 'new' : 'old'), failure + ': target preserved or restored');
-        assert(spawns == (failure == 'cleanup' ? 1 : 0), failure + ': no cleanup on failure');
+        assert(spawns == 0, failure + ': candidate never executed as helper');
         assert(serviceCloses == 1, failure + ': service closed once');
         handles.forEach(function (handle) { assert(handle.closed == 1, failure + ': process handle closed once'); });
         assert(logs.join('').indexOf('FAILED:') >= 0, failure + ': diagnostic failure');
@@ -140,8 +142,8 @@ try
             try { service.start(); } finally { service.close(); }
             done(); break;
         case 'Update':
-            require('windows-service-update').start('ma-031-MeshTest', config.candidate, config.target);
-            done(); break;
+            require('windows-service-update').start('ma-031-MeshTest', config.candidate, config.target, done);
+            break;
         case 'Reject':
             var rejected = false;
             try { require('windows-service-update').start('ma-031-MeshTest', config.candidate, config.target); }
@@ -155,6 +157,10 @@ try
             try { require('windows-service-update').start('ma-031-MeshTest', config.candidate, config.target); }
             catch (e) { denied = true; }
             assert(denied, 'unreadable candidate rejected'); done(); break;
+        case 'Killed':
+            require('windows-service-update').start('ma-031-MeshTest', config.candidate, config.target, function (error)
+            { assert(error && String(error).indexOf('worker did not start') >= 0, 'killed worker rejected'); done(); });
+            break;
         case 'Uninstall':
             service = manager.getService('ma-031-MeshTest');
             function uninstall(error)
