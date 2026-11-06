@@ -28,5 +28,6 @@ void test_digest(void);
 void test_websocket(void);
 void test_timer_identity(void);
 void test_kvm_safety(void);
+void test_microstack_fixes(void);
 
 #endif

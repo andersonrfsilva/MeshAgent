@@ -36,6 +36,7 @@ limitations under the License.
 #include "ILibWebClient.h"
 #include "ILibCrypto.h"
 #include "ILibRemoteLogging.h"
+#include <ctype.h>
 
 #define DIGEST_AUTHENTICATION_NONCE_DEFAULT_DURATION_MINUTES 15
 #define ILibWebServer_StreamHeader_Raw_MaxHeaderLength 4096
@@ -1271,14 +1272,18 @@ int ILibWebServer_Digest_ParseAuthenticationHeader2(char* value, int valueLen, c
 	len = valueLen - (i + 1);
 
 	len = ILibTrimString(tokenValue, len);
-	if ((*tokenValue)[0] == '\'' || (*tokenValue)[0] == '\"')
+	if (len > 0 && ((*tokenValue)[0] == '\'' || (*tokenValue)[0] == '\"'))
 	{
+		// Quoted value: the same quote character must close it
+		char quote = (*tokenValue)[0];
 		*tokenValue += 1;
 		len -= 1;
-	}
-	if ((*tokenValue)[len - 1] == '\'' || (*tokenValue)[len - 1] == '\"')
-	{
+		if (len == 0 || (*tokenValue)[len - 1] != quote) { return(1); } // Unmatched quote
 		len -= 1;
+	}
+	else if (len > 0 && ((*tokenValue)[len - 1] == '\'' || (*tokenValue)[len - 1] == '\"'))
+	{
+		return(1); // Closing quote without an opening quote
 	}
 	if (len > INT32_MAX) { return(1); }
 	*tokenValueLen = (int)len;
@@ -1286,8 +1291,19 @@ int ILibWebServer_Digest_ParseAuthenticationHeader2(char* value, int valueLen, c
 }
 void ILibWebServer_Digest_ParseAuthenticationHeader(void* table, char* value, int valueLen)
 {
-	struct parser_result *pr = ILibParseStringAdv(value, 7, valueLen - 7, ",", 1);
-	struct parser_result_field *f = pr->FirstResult;
+	struct parser_result *pr;
+	struct parser_result_field *f;
+	int j;
+
+	// The header must start with the "Digest " scheme (case-insensitive)
+	if (value == NULL || valueLen < 7) { return; }
+	for (j = 0; j < 7; ++j)
+	{
+		if (tolower((unsigned char)value[j]) != "digest "[j]) { return; }
+	}
+
+	pr = ILibParseStringAdv(value, 7, valueLen - 7, ",", 1);
+	f = pr->FirstResult;
 
 	while (f != NULL)
 	{
