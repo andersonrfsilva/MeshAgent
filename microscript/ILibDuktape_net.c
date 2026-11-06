@@ -954,8 +954,10 @@ void ILibDuktape_net_server_OnReceive(ILibAsyncServerSocket_ServerModule AsyncSe
 	ILibDuktape_net_server_session *session = (ILibDuktape_net_server_session*)*user;
 	if (!ILibMemory_CanaryOK(session)) { *p_beginPointer = endPointer;  return; }
 
+	if (*p_beginPointer < 0 || *p_beginPointer > endPointer) { *p_beginPointer = endPointer; return; }
+
 	session->unshiftBytes = 0;
-	ILibDuktape_DuplexStream_WriteData(session->stream, buffer + *p_beginPointer, endPointer);
+	ILibDuktape_DuplexStream_WriteData(session->stream, buffer + *p_beginPointer, endPointer - *p_beginPointer);
 	*p_beginPointer = endPointer - session->unshiftBytes;
 }
 void ILibDuktape_net_server_OnInterrupt(ILibAsyncServerSocket_ServerModule AsyncServerSocketModule, ILibAsyncServerSocket_ConnectionToken ConnectionToken, void *user)
