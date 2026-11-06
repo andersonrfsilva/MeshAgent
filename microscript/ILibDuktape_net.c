@@ -455,7 +455,7 @@ duk_ret_t ILibDuktape_net_socket_connect(duk_context *ctx)
 		winIPC->bufferLength = ILibDuktape_net_IPC_BUFFERSIZE;
 		ILibMemory_ReallocateRaw(&(winIPC->buffer), ILibDuktape_net_IPC_BUFFERSIZE);
 
-		if ((winIPC->mPipeHandle = CreateFileA(path, GENERIC_READ | FILE_WRITE_DATA, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0)) == INVALID_HANDLE_VALUE)
+		if ((winIPC->mPipeHandle = CreateFileA(path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, 0)) == INVALID_HANDLE_VALUE)
 		{
 			// We'll emit the 'error' event on the next event loop, becuase if 'createConnection' was called, there is no way the event listener is set yet
 			ILibDuktape_Immediate(ctx, (void**)&winIPC, 1, ILibDuktape_net_socket_ipc_error);
@@ -1480,13 +1480,22 @@ duk_ret_t ILibDuktape_net_server_listen(duk_context *ctx)
 
 		SECURITY_ATTRIBUTES IPC_SA = { 0 };
 		SECURITY_ATTRIBUTES *pIPC_SA = &IPC_SA;
-		PACL IPC_ACL;
+		PACL IPC_ACL = NULL;
 		SECURITY_DESCRIPTOR IPC_SD;
-		EXPLICIT_ACCESS IPC_EA = { 0 };
+		EXPLICIT_ACCESS IPC_EA[3] = { 0 };
+		PSID IPC_SIDS[3] = { NULL, NULL, NULL };
+		SID_IDENTIFIER_AUTHORITY worldAuthority = SECURITY_WORLD_SID_AUTHORITY;
+		SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+		DWORD ipcError = ERROR_SUCCESS;
+		DWORD pipeFlags = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+		duk_uarridx_t ipcIndex;
 				
 		duk_push_this(ctx);												// [server]
 		duk_get_prop_string(ctx, -1, ILibDuktape_net_ConcurrencyArray);	// [server][array]
+		ipcIndex = (duk_uarridx_t)duk_get_length(ctx, -1);
+		if (ipcIndex == 0) { pipeFlags |= FILE_FLAG_FIRST_PIPE_INSTANCE; }
 		ILibDuktape_net_WindowsIPC *winIPC = (ILibDuktape_net_WindowsIPC*)Duktape_PushBuffer(ctx, sizeof(ILibDuktape_net_WindowsIPC));
+		memset(winIPC, 0, sizeof(ILibDuktape_net_WindowsIPC));
 		duk_dup(ctx, -1);												// [server][array][buffer][buffer]
 		duk_array_push(ctx, -3);										// [server][array][buffer]
 		duk_remove(ctx, -2);											// [server][buffer]
@@ -1494,8 +1503,11 @@ duk_ret_t ILibDuktape_net_server_listen(duk_context *ctx)
 		duk_pop(ctx);													// [server]
 
 		winIPC->overlapped.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+		if (winIPC->overlapped.hEvent == NULL) { ipcError = GetLastError(); goto IPC_Cleanup; }
 		winIPC->read_overlapped.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+		if (winIPC->read_overlapped.hEvent == NULL) { ipcError = GetLastError(); goto IPC_Cleanup; }
 		winIPC->write_overlapped.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+		if (winIPC->write_overlapped.hEvent == NULL) { ipcError = GetLastError(); goto IPC_Cleanup; }
 		winIPC->ctx = ctx;
 		winIPC->mServer = duk_get_heapptr(ctx, -1);
 		winIPC->mChain = duk_ctx_chain(ctx);
@@ -1508,16 +1520,30 @@ duk_ret_t ILibDuktape_net_server_listen(duk_context *ctx)
 		if (Duktape_GetBooleanProperty(ctx, 0, "writableAll", 0) != 0)
 		{
 			// World Writable, so we need to set the Security Descriptor to reflect that
-			IPC_EA.grfAccessMode = SET_ACCESS;
-			IPC_EA.grfInheritance = NO_INHERITANCE;
-			IPC_EA.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
-			IPC_EA.Trustee.TrusteeForm = TRUSTEE_IS_NAME;
-			IPC_EA.Trustee.TrusteeType = TRUSTEE_IS_GROUP;
-			IPC_EA.Trustee.ptstrName = "EVERYONE";
-
-			SetEntriesInAcl(1, &IPC_EA, NULL, &IPC_ACL);
-			InitializeSecurityDescriptor(&IPC_SD, SECURITY_DESCRIPTOR_REVISION);
-			SetSecurityDescriptorDacl(&IPC_SD, TRUE, IPC_ACL, FALSE);
+			if (!AllocateAndInitializeSid(&worldAuthority, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &IPC_SIDS[0]) ||
+				!AllocateAndInitializeSid(&ntAuthority, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &IPC_SIDS[1]) ||
+				!AllocateAndInitializeSid(&ntAuthority, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &IPC_SIDS[2]))
+			{
+				ipcError = GetLastError();
+				goto IPC_Cleanup;
+			}
+			for (i = 0; i < 3; ++i)
+			{
+				IPC_EA[i].grfAccessMode = SET_ACCESS;
+				IPC_EA[i].grfInheritance = NO_INHERITANCE;
+				IPC_EA[i].grfAccessPermissions = i == 0 ? FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE : FILE_ALL_ACCESS;
+				IPC_EA[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+				IPC_EA[i].Trustee.TrusteeType = i == 1 ? TRUSTEE_IS_USER : TRUSTEE_IS_GROUP;
+				IPC_EA[i].Trustee.ptstrName = (LPSTR)IPC_SIDS[i];
+			}
+			ipcError = SetEntriesInAcl(3, IPC_EA, NULL, &IPC_ACL);
+			if (ipcError != ERROR_SUCCESS) { goto IPC_Cleanup; }
+			if (!InitializeSecurityDescriptor(&IPC_SD, SECURITY_DESCRIPTOR_REVISION) ||
+				!SetSecurityDescriptorDacl(&IPC_SD, TRUE, IPC_ACL, FALSE))
+			{
+				ipcError = GetLastError();
+				goto IPC_Cleanup;
+			}
 
 			memset(&IPC_SA, 0, sizeof(SECURITY_ATTRIBUTES));
 			IPC_SA.nLength = sizeof(SECURITY_ATTRIBUTES);
@@ -1530,14 +1556,14 @@ duk_ret_t ILibDuktape_net_server_listen(duk_context *ctx)
 			pIPC_SA = NULL;
 		}
 
-		winIPC->mPipeHandle = CreateNamedPipeA((LPCSTR)ipc, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+		winIPC->mPipeHandle = CreateNamedPipeA((LPCSTR)ipc, pipeFlags,
 			PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
 			(DWORD)maxConnections, ILibDuktape_net_IPC_BUFFERSIZE, ILibDuktape_net_IPC_BUFFERSIZE, 0, pIPC_SA);
 		if (winIPC->mPipeHandle == INVALID_HANDLE_VALUE)
 		{
-			DWORD err = GetLastError();
-			CloseHandle(winIPC->overlapped.hEvent); winIPC->overlapped.hEvent = NULL;
-			return(ILibDuktape_Error(ctx, "Error Creating Named Pipe: %s", ipc));
+			ipcError = GetLastError();
+			winIPC->mPipeHandle = NULL;
+			goto IPC_Cleanup;
 		}
 		//printf("ConnectNamedPipe(%s)\n", ipc);
 		duk_push_sprintf(ctx, "net.ipcServer [listen: %s]", ipc);
@@ -1545,7 +1571,22 @@ duk_ret_t ILibDuktape_net_server_listen(duk_context *ctx)
 		ILibChain_AddWaitHandleEx(duk_ctx_chain(ctx), winIPC->overlapped.hEvent, -1, ILibDuktape_net_server_IPC_ConnectSink, winIPC, (char*)duk_get_string(ctx, -1));
 		duk_pop(ctx);
 
-		if (pIPC_SA != NULL) { LocalFree(IPC_ACL); }
+	IPC_Cleanup:
+		if (IPC_ACL != NULL) { LocalFree(IPC_ACL); }
+		for (i = 0; i < 3; ++i)
+		{
+			if (IPC_SIDS[i] != NULL) { FreeSid(IPC_SIDS[i]); }
+		}
+		if (ipcError != ERROR_SUCCESS)
+		{
+			if (winIPC->overlapped.hEvent != NULL) { CloseHandle(winIPC->overlapped.hEvent); winIPC->overlapped.hEvent = NULL; }
+			if (winIPC->read_overlapped.hEvent != NULL) { CloseHandle(winIPC->read_overlapped.hEvent); winIPC->read_overlapped.hEvent = NULL; }
+			if (winIPC->write_overlapped.hEvent != NULL) { CloseHandle(winIPC->write_overlapped.hEvent); winIPC->write_overlapped.hEvent = NULL; }
+			duk_get_prop_string(ctx, -1, ILibDuktape_net_ConcurrencyArray);
+			duk_array_remove(ctx, -1, ipcIndex);
+			duk_pop(ctx);
+			return(ILibDuktape_Error(ctx, "Error Creating Named Pipe: %s (%lu)", ipc, (unsigned long)ipcError));
+		}
 		return(1);
 #endif
 	}
