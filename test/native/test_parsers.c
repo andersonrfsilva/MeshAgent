@@ -111,6 +111,7 @@ int main(void)
 	test_websocket();
 	test_serverid();
 	test_control_bounds();
+	test_timer_identity();
 
 	if (failures != 0) { printf("%d check(s) failed\n", failures); }
 	return failures == 0 ? 0 : 1;
