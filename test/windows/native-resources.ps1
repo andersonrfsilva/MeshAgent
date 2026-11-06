@@ -30,16 +30,24 @@ exit /b %ERRORLEVEL%
         if (-not $acl.AreAccessRulesProtected) { throw 'Dump DACL not protected' }
         $sids = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value })
         if ($sids.Count -ne 2 -or 'S-1-5-18' -notin $sids -or 'S-1-5-32-544' -notin $sids) { throw 'Unexpected dump ACL' }
+        $firstWrite = (Get-Item $dump).LastWriteTimeUtc
+        $firstDumpTime = [BitConverter]::ToUInt32($bytes, 20)
+        Start-Sleep -Seconds 2
+        & $child $dump
+        if ($LASTEXITCODE -ne 254) { throw 'Unexpected second dump child exit' }
+        if (-not (Test-Path $dump -PathType Leaf)) { throw 'Second dump missing' }
+        $bytes = [IO.File]::ReadAllBytes($dump)
+        if ((Get-Item $dump).LastWriteTimeUtc -le $firstWrite -or [BitConverter]::ToUInt32($bytes, 20) -le $firstDumpTime) { throw 'Second dump not newer' }
+        if ([BitConverter]::ToUInt64($bytes, 24) -ne 0x44) { throw 'Wrong second dump mask' }
+        if ((Get-Acl $dump).Sddl -ne $acl.Sddl) { throw 'Second dump ACL changed' }
         $existing = "$directory\existing.dmp"
         [IO.File]::WriteAllText($existing, 'unchanged')
         $beforeAcl = (Get-Acl $existing).Sddl
-        & $child $existing
-        if ([IO.File]::ReadAllText($existing) -ne 'unchanged' -or (Get-Acl $existing).Sddl -ne $beforeAcl) { throw 'Existing file changed' }
         $link = "$directory\reparse.dmp"
         New-Item -ItemType SymbolicLink -Path $link -Target $existing | Out-Null
         & $child $link
         if ([IO.File]::ReadAllText($existing) -ne 'unchanged' -or (Get-Acl $existing).Sddl -ne $beforeAcl) { throw 'Reparse target changed' }
-        Write-Output 'Dump PASS flags=0x44 ACL=SY/BA protected existing/reparse unchanged'
+        Write-Output 'Dump PASS flags=0x44 ACL=SY/BA protected consecutive dumps replaced reparse unchanged'
     } finally {
         if (Test-Path "$directory\reparse.dmp") { Remove-Item "$directory\reparse.dmp" -Force }
         Remove-Item $directory -Recurse -Force

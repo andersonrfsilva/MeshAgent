@@ -2723,7 +2723,43 @@ void ILib_WindowsExceptionDebugEx(ILib_DumpEnabledContext *dumpEnabledExceptionC
 			SetSecurityDescriptorDacl(&descriptor, TRUE, acl, FALSE) &&
 			SetSecurityDescriptorControl(&descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED))
 		{
-			HANDLE hDumpFile = CreateFileW((LPCWSTR)g_ILibCrashDump_path, GENERIC_WRITE, 0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+			HANDLE hDumpFile = INVALID_HANDLE_VALUE;
+			HANDLE existing = CreateFileW((LPCWSTR)g_ILibCrashDump_path, DELETE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+			BOOL canCreate = FALSE;
+			if (existing != INVALID_HANDLE_VALUE)
+			{
+				BY_HANDLE_FILE_INFORMATION info;
+				FILE_DISPOSITION_INFO disposition = { TRUE };
+				if (!GetFileInformationByHandle(existing, &info))
+				{
+					OutputDebugStringA("MeshAgent: crash dump inspection failed");
+				}
+				else if ((info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+				{
+					OutputDebugStringA("MeshAgent: crash dump destination is a reparse point or directory");
+				}
+				else if (!SetFileInformationByHandle(existing, FileDispositionInfo, &disposition, sizeof(disposition)))
+				{
+					OutputDebugStringA("MeshAgent: stale crash dump removal failed");
+				}
+				else
+				{
+					canCreate = TRUE;
+				}
+				CloseHandle(existing);
+			}
+			else if (GetLastError() == ERROR_FILE_NOT_FOUND)
+			{
+				canCreate = TRUE;
+			}
+			else
+			{
+				OutputDebugStringA("MeshAgent: crash dump destination open failed");
+			}
+			if (canCreate)
+			{
+				hDumpFile = CreateFileW((LPCWSTR)g_ILibCrashDump_path, GENERIC_WRITE, 0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+			}
 			if (hDumpFile != INVALID_HANDLE_VALUE)
 			{
 				MINIDUMP_EXCEPTION_INFORMATION i;
