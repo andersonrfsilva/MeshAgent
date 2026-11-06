@@ -127,6 +127,30 @@ reboot
 When you are ready to install the agent, you'll need to copy the binary to a path that is not marked noexec, like /usr/local,
 so that you can execute the installer from there.
 
+## Build Hardening
+Compile and link hardening flags live in `HARDEN_CFLAGS` / `HARDEN_LDFLAGS` in the makefile, not in the per-architecture `CEXTRA` overrides, so every ARCHID inherits them. Each flag is probed with the selected compiler against `meshcore/dummy.c` and dropped only if that compiler rejects it:
+
+| Flag | Where | Purpose |
+|---|---|---|
+| `-fstack-protector` | compile | stack protector |
+| `-D_FORTIFY_SOURCE=2` | compile | fortified libc calls (effective with `-O2`, i.e. release builds) |
+| `-Wformat -Wformat-security` | compile | format string warnings |
+| `-Wl,-z,relro,-z,now` | final ELF link | full RELRO, immediate binding |
+| `-Wl,-z,noexecstack` | final ELF link | non-executable stack |
+
+The ELF link flags are applied to Linux and BSD builds and also when `SKIPFLAGS` is set. They are not passed on macOS.
+
+Check a built binary with:
+```
+sh test/build-hardening.sh meshagent_x86-64
+```
+
+PIE is deferred. A `-fPIE -pie` link of ARCHID 6 fails because the vendored `libturbojpeg.a` (and the prebuilt OpenSSL archives) are not position independent (`R_X86_64_32S` relocation against `jpeg_natural_order`), so the existing `-no-pie` probe stays. PIE needs those archives rebuilt with `-fPIC`.
+
+Legacy toolchains (`PATH_MIPS` GCC 3.4.6, `PATH_ARM5`, `PATH_POGO`, `PATH_LINARO`, `PATH_POKY`/`PATH_POKY64`, `PATH_RPI` and the OpenWrt toolchains) are unverified: they were not available to probe, so their flag support is not recorded here. Only ARCHID 6 (x86-64 glibc, native) was built and checked.
+
+The libjpeg-turbo header baseline is 1.5.2 (`lib-jpeg-turbo/includes/jconfig.h`); the provenance of each prebuilt archive is not verified.
+
 ## Self Test
 The MeshAgent has the ability to run a self test script, to aid in testing features of the Mesh Agent in consistent/reproducable fashion. 
 
