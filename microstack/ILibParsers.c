@@ -2708,20 +2708,36 @@ void ILib_WindowsExceptionDebugEx(ILib_DumpEnabledContext *dumpEnabledExceptionC
 
 	if (g_ILibCrashDump_path != NULL)
 	{
-		HANDLE hDumpFile = CreateFileW((LPCWSTR)g_ILibCrashDump_path, GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
-		MINIDUMP_EXCEPTION_INFORMATION i;
-		i.ClientPointers = FALSE;
-		i.ExceptionPointers = (PEXCEPTION_POINTERS)dumpEnabledExceptionContext;
-		i.ThreadId = GetCurrentThreadId();
-		MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), hDumpFile, 
-			MiniDumpWithIndirectlyReferencedMemory |
-			MiniDumpWithPrivateReadWriteMemory |
-			MiniDumpWithDataSegs |
-			MiniDumpWithHandleData |
-			MiniDumpWithFullMemoryInfo |
-			MiniDumpWithThreadInfo |
-			MiniDumpWithUnloadedModules , &i, NULL, NULL);
-		CloseHandle(hDumpFile);
+		BYTE systemSid[SECURITY_MAX_SID_SIZE], adminSid[SECURITY_MAX_SID_SIZE], aclBuffer[256];
+		DWORD systemSize = sizeof(systemSid), adminSize = sizeof(adminSid);
+		SECURITY_DESCRIPTOR descriptor;
+		SECURITY_ATTRIBUTES attributes = { sizeof(SECURITY_ATTRIBUTES), &descriptor, FALSE };
+		PACL acl = (PACL)aclBuffer;
+		// CREATE_NEW rejects existing files and reparse destinations without modifying them.
+		if (CreateWellKnownSid(WinLocalSystemSid, NULL, systemSid, &systemSize) &&
+			CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, adminSid, &adminSize) &&
+			InitializeAcl(acl, sizeof(aclBuffer), ACL_REVISION) &&
+			AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, systemSid) &&
+			AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, adminSid) &&
+			InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) &&
+			SetSecurityDescriptorDacl(&descriptor, TRUE, acl, FALSE) &&
+			SetSecurityDescriptorControl(&descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED))
+		{
+			HANDLE hDumpFile = CreateFileW((LPCWSTR)g_ILibCrashDump_path, GENERIC_WRITE, 0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+			if (hDumpFile != INVALID_HANDLE_VALUE)
+			{
+				MINIDUMP_EXCEPTION_INFORMATION i;
+				i.ClientPointers = FALSE;
+				i.ExceptionPointers = (PEXCEPTION_POINTERS)dumpEnabledExceptionContext;
+				i.ThreadId = GetCurrentThreadId();
+				if (!MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), hDumpFile,
+					(MINIDUMP_TYPE)(MiniDumpNormal | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithHandleData), &i, NULL, NULL))
+				{
+					OutputDebugStringA("MeshAgent: crash dump write failed");
+				}
+				CloseHandle(hDumpFile);
+			}
+		}
 	}
 
 

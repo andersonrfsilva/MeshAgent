@@ -1375,3 +1375,85 @@ exports.floatResolution = function ()
         finally { if (started) { gdip.GdiplusShutdown(token.Deref()); } }
     }
 };
+
+exports.live = function (taskCount, wmiCount, done)
+{
+    var tasks = loadModule('win-tasks', {}), wmi = loadModule('win-wmi', {}), gm = require('_GenericMarshal');
+    var kernel = gm.CreateNativeProxy('kernel32.dll');
+    kernel.CreateMethod('GetCurrentProcess');
+    kernel.CreateMethod('GetProcessHandleCount');
+    var processHandle = kernel.GetCurrentProcess(), output = gm.CreateVariable(4);
+    var prefix = 'ma-033-' + process.pid + '-', sequence = 0, samples = [], stage = 0, iteration = 0;
+    var owner = require('user-sessions').getProcessOwnerName(process.pid);
+    var start = new Date(Date.now() + 86400000).toISOString();
+    var end = new Date(Date.now() + 172800000).toISOString();
+    console.log('TASK_PREFIX=' + prefix);
+    function taskCycle()
+    {
+        var name = prefix + sequence++, task = null, added = false;
+        try
+        {
+            tasks.addTask({ name: name, user: owner.name, domain: owner.domain, startTime: start, endTime: end,
+                execPath: process.env.windir + '\\System32\\cmd.exe', arguments: ['/c', 'exit', '0'] });
+            added = true;
+            task = tasks.getTask({ name: name });
+            task.close();
+            task.close();
+        }
+        finally
+        {
+            try { if (task) { task.close(); } }
+            finally { if (added) { tasks.deleteTask(name); } }
+        }
+    }
+    function wmiCycle()
+    {
+        var result = wmi.query('ROOT\\CIMV2', 'SELECT Caption FROM Win32_OperatingSystem', ['Caption']);
+        assert(result && result.length > 0, 'empty WMI result');
+    }
+    function sample(next)
+    {
+        Duktape.gc();
+        setTimeout(function ()
+        {
+            try
+            {
+                Duktape.gc();
+                assert(kernel.GetProcessHandleCount(processHandle, output).Val !== 0, 'GetProcessHandleCount failed');
+                var count = output.toBuffer().readUInt32LE(0);
+                samples.push(count);
+                console.log((stage === 0 ? 'tasks' : 'wmi') + '[' + iteration + ']=' + count);
+                assert(count === samples[0], 'handle count growth: ' + samples.join(','));
+                next();
+            }
+            catch (error) { done(error); }
+        }, 50);
+    }
+    function run()
+    {
+        try
+        {
+            var cycle = stage === 0 ? taskCycle : wmiCycle;
+            var count = stage === 0 ? taskCount : wmiCount;
+            while (iteration < count)
+            {
+                cycle();
+                ++iteration;
+                if (iteration === 25 || iteration === 50 || iteration === count) { sample(run); return; }
+            }
+            if (stage === 0)
+            {
+                stage = 1; iteration = 0; samples = [];
+                sample(run);
+            }
+            else { console.log('tasks=' + taskCount + ' wmi=' + wmiCount + ' PASS'); done(); }
+        }
+        catch (error) { done(error); }
+    }
+    try
+    {
+        for (var warm = 0; warm < 10; ++warm) { taskCycle(); wmiCycle(); }
+        sample(run);
+    }
+    catch (error) { done(error); }
+};
