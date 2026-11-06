@@ -1802,97 +1802,158 @@ duk_ret_t ILibDuktape_MeshAgent_ServerInfo(duk_context *ctx)
 	return(1);
 }
 #ifndef MICROSTACK_NOTLS
+#include <openssl/rand.h>
+#endif
+#ifndef MICROSTACK_NOTLS
 duk_ret_t ILibDuktape_MeshAgent_GenerateCertsForDiagnosticAgent(duk_context *ctx)
 {
 	char tmp[UTIL_SHA384_HASHSIZE] = { 0 };
-	struct util_cert tmpCert;
-
+	struct util_cert tmpCert = { 0 };
+	unsigned char randomPassword[32] = { 0 };
+	char password[65] = { 0 };
+	char *pfx = NULL;
+	const char *error = "Error Generating Certificates using OpenSSL";
+	int l = 0;
 #ifdef WIN32
-	char *rootSubject = (char*)duk_require_string(ctx, 0);
+	int i;
+	duk_size_t subjectLength;
+	char *rootSubject = (char*)duk_require_lstring(ctx, 0, &subjectLength);
+	char activeSubject[255];
+	BYTE activeEncoded[512], requestedEncoded[512];
+	CERT_NAME_BLOB activeName = { sizeof(activeEncoded), activeEncoded };
+	CERT_NAME_BLOB requestedName = { sizeof(requestedEncoded), requestedEncoded };
+	wchar_t widePassword[65] = { 0 };
+	wincrypto_object j = NULL;
+	char *cert_der = NULL;
 
-	duk_push_this(ctx);							
+	duk_push_this(ctx);
 	MeshAgentHostContainer *agent = (MeshAgentHostContainer*)Duktape_GetPointerProperty(ctx, -1, MESH_AGENT_PTR);
+	if (subjectLength == 0 || subjectLength > 64 || strlen(rootSubject) != subjectLength)
+	{
+		return(ILibDuktape_Error(ctx, "Invalid diagnostic certificate subject"));
+	}
+	if (agent->noCertStore == 0)
+	{
+		if (agent->meshServiceName == NULL)
+		{
+			return(ILibDuktape_Error(ctx, "Cannot identify active certificate subject"));
+		}
+		if (strcmp(agent->meshServiceName, "Mesh Agent") == 0)
+		{
+			sprintf_s(activeSubject, sizeof(activeSubject), "CN=MeshNode%s", (agent->capabilities & MeshCommand_AuthInfo_CapabilitiesMask_RECOVERY) == MeshCommand_AuthInfo_CapabilitiesMask_RECOVERY ? "DiagnosticCertificate" : "Certificate");
+		}
+		else
+		{
+			sprintf_s(activeSubject, sizeof(activeSubject), "CN=%s_Node%s", agent->meshServiceName, (agent->capabilities & MeshCommand_AuthInfo_CapabilitiesMask_RECOVERY) == MeshCommand_AuthInfo_CapabilitiesMask_RECOVERY ? "DiagnosticCertificate" : "Certificate");
+		}
+		if (!CertStrToNameA(X509_ASN_ENCODING, activeSubject, CERT_X500_NAME_STR, NULL, activeName.pbData, &activeName.cbData, NULL) ||
+			!CertStrToNameA(X509_ASN_ENCODING, rootSubject, CERT_X500_NAME_STR, NULL, requestedName.pbData, &requestedName.cbData, NULL))
+		{
+			return(ILibDuktape_Error(ctx, "Invalid diagnostic certificate subject"));
+		}
+		if (CertCompareCertificateName(X509_ASN_ENCODING, &activeName, &requestedName))
+		{
+			return(ILibDuktape_Error(ctx, "Diagnostic subject matches active certificate"));
+		}
+	}
+	if (BCryptGenRandom(NULL, randomPassword, sizeof(randomPassword), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+#else
+	if (RAND_bytes(randomPassword, sizeof(randomPassword)) != 1)
 #endif
-
+	{
+		error = "Error generating diagnostic certificate password";
+		goto diagnostic_error;
+	}
+	util_tohex((char*)randomPassword, sizeof(randomPassword), password);
+#ifdef WIN32
+	for (i = 0; i < sizeof(password); ++i) { widePassword[i] = (wchar_t)password[i]; }
+#endif
 	duk_push_object(ctx);
 
 #ifdef WIN32
-	wincrypto_object j = NULL;
-	char *cert_der = NULL, *cert_pfx = NULL;
-	if (agent->noCertStore == 0 && (j=wincrypto_open(TRUE, rootSubject)) != NULL) // Force certificate re-generation
+	if (agent->noCertStore == 0)
 	{
-		int l;
-		do {
+		error = "Error Generating Certificates using WinCrypto";
+		j = wincrypto_open(TRUE, rootSubject); // Force certificate re-generation
+		if (j == NULL) { goto diagnostic_error; }
+		do
+		{
 			// Finish off work with our own certificate
 			l = wincrypto_getcert(&cert_der, j);
-			if (l > 0)
+			if (l <= 0 || util_from_cer(cert_der, l, &tmpCert) == 0) { goto diagnostic_error; }
+			util_keyhash(tmpCert, tmp);
+			util_freecert(&tmpCert);
+			if (((int*)tmp)[0] == 0)
 			{
-				util_from_cer(cert_der, l, &tmpCert);
-				util_keyhash(tmpCert, tmp);
-				if (((int*)tmp)[0] == 0) { wincrypto_close(j); j=wincrypto_open(1, rootSubject); }
+				wincrypto_close(j);
+				j = NULL;
+				j = wincrypto_open(TRUE, rootSubject);
+				if (j == NULL) { goto diagnostic_error; }
 			}
-		} while (l != 0 && ((int*)tmp)[0] == 0); // This removes any chance that the self_id starts with 32 bits of zeros.
+		} while (((int*)tmp)[0] == 0); // This removes any chance that the self_id starts with 32 bits of zeros.
 
-		if (l > 0)
-		{
-			// Save the root cert in CER format
-			duk_push_object(ctx);												// [object][root]
-			char *rootBuffer = duk_push_fixed_buffer(ctx, l);					// [object][root][buffer]
-			duk_push_buffer_object(ctx, -1, 0, l, DUK_BUFOBJ_NODEJS_BUFFER);	// [object][root][buffer][nodeBuffer]
-			duk_put_prop_string(ctx, -3, "der");								// [object][root][buffer]
-			duk_pop(ctx);														// [object][root]
-			duk_put_prop_string(ctx, -2, "root");								// [object]
-			memcpy_s(rootBuffer, l, cert_der, l);
+		// Save the root cert in CER format
+		duk_push_object(ctx);
+		char *rootBuffer = duk_push_fixed_buffer(ctx, l);
+		memcpy_s(rootBuffer, l, cert_der, l);
+		duk_push_buffer_object(ctx, -1, 0, l, DUK_BUFOBJ_NODEJS_BUFFER);
+		duk_put_prop_string(ctx, -3, "der");
+		duk_pop(ctx);
+		duk_put_prop_string(ctx, -2, "root");
 
-			// Generate a new TLS certificate & save it.
-			l = wincrypto_mkCert(j, rootSubject, L"CN=localhost", CERTIFICATE_TLS_SERVER, L"hidden", &cert_pfx);
-
-			duk_push_object(ctx);												// [object][tls]
-			char *buffer = duk_push_fixed_buffer(ctx, l);						// [object][tls][buffer]
-			duk_push_buffer_object(ctx, -1, 0, l, DUK_BUFOBJ_NODEJS_BUFFER);	// [object][tls][buffer][nodeBuffer]
-			duk_put_prop_string(ctx, -3, "pfx");								// [object][tls][buffer]
-			duk_pop(ctx);														// [object][tls]
-			duk_push_string(ctx, "hidden"); duk_put_prop_string(ctx, -2, "passphrase");
-			duk_put_prop_string(ctx, -2, "tls");								// [object]
-			memcpy_s(buffer, l, cert_pfx, l);
-			util_free(cert_pfx);
-			wincrypto_close(j);
-			return(1);
-		}
-
-		// wincrypto error
-		return(ILibDuktape_Error(ctx, "Error Generating Certificates using WinCrypto"));
+		// Generate a new TLS certificate & save it.
+		l = wincrypto_mkCert(j, rootSubject, L"CN=localhost", CERTIFICATE_TLS_SERVER, widePassword, &pfx);
+		if (l <= 0) { goto diagnostic_error; }
+		duk_push_object(ctx);
+		char *buffer = duk_push_fixed_buffer(ctx, l);
+		memcpy_s(buffer, l, pfx, l);
+		duk_push_buffer_object(ctx, -1, 0, l, DUK_BUFOBJ_NODEJS_BUFFER);
+		duk_put_prop_string(ctx, -3, "pfx");
+		duk_pop(ctx);
+		duk_push_string(ctx, password); duk_put_prop_string(ctx, -2, "passphrase");
+		duk_put_prop_string(ctx, -2, "tls");
+		wincrypto_close(j);
+		j = NULL;
 	}
-	else 
+	else
 	{
 #endif
 		// Generate a new self-signed root certificate for this node using OpenSSL
 		do
 		{
-			if (util_mkCert(NULL, &(tmpCert), 3072, 10000, "MeshNodeCertificate", CERTIFICATE_ROOT, NULL) == 0)
+			util_freecert(&tmpCert);
+			if (util_mkCert(NULL, &tmpCert, 3072, 10000, "MeshNodeCertificate", CERTIFICATE_ROOT, NULL) == 0)
 			{
-				return(ILibDuktape_Error(ctx, "Error Generating Certificates using OpenSSL"));
+				goto diagnostic_error;
 			}
 			util_keyhash(tmpCert, tmp);
 		} while (((int*)tmp)[0] == 0); // This removes any chance that the self_id starts with 32 bits of zeros.
-		
-		duk_push_object(ctx);													// [object][root]
-		char *pfx = NULL;
-		int pfxLen = util_to_p12(tmpCert, "hidden", &pfx);
-		char *jspfx = duk_push_fixed_buffer(ctx, pfxLen);						// [object][root][buffer]
-		duk_push_buffer_object(ctx, -1, 0, pfxLen, DUK_BUFOBJ_NODEJS_BUFFER);	// [object][root][buffer][nodeBuffer]
-		duk_put_prop_string(ctx, -3, "pfx");									// [object][root][buffer]
-		duk_pop(ctx);															// [object][root]
-		duk_push_string(ctx, "hidden"); duk_put_prop_string(ctx, -2, "passphrase");
-		duk_put_prop_string(ctx, -2, "root");									// [object]
 
-		memcpy_s(jspfx, pfxLen, pfx, pfxLen);
-		util_free(pfx);
-		util_freecert(&tmpCert);
-		return(1);
+		l = util_to_p12(tmpCert, password, &pfx);
+		if (l <= 0) { goto diagnostic_error; }
+		duk_push_object(ctx);
+		char *jspfx = duk_push_fixed_buffer(ctx, l);
+		memcpy_s(jspfx, l, pfx, l);
+		duk_push_buffer_object(ctx, -1, 0, l, DUK_BUFOBJ_NODEJS_BUFFER);
+		duk_put_prop_string(ctx, -3, "pfx");
+		duk_pop(ctx);
+		duk_push_string(ctx, password); duk_put_prop_string(ctx, -2, "passphrase");
+		duk_put_prop_string(ctx, -2, "root");
 #ifdef WIN32
 	}
 #endif
+	error = NULL;
+diagnostic_error:
+	util_free(pfx);
+	util_freecert(&tmpCert);
+	OPENSSL_cleanse(randomPassword, sizeof(randomPassword));
+	OPENSSL_cleanse(password, sizeof(password));
+#ifdef WIN32
+	wincrypto_close(j);
+	SecureZeroMemory(widePassword, sizeof(widePassword));
+#endif
+	if (error != NULL) { return(ILibDuktape_Error(ctx, "%s", error)); }
+	return(1);
 }
 #endif
 
@@ -2269,8 +2330,13 @@ int agent_GenerateCertificates(MeshAgentHostContainer *agent, char* certfile)
 #endif
 
 	// Clear the certs in the database.
-	ILibSimpleDataStore_Delete(agent->masterDb, "SelfNodeCert");
-	ILibSimpleDataStore_Delete(agent->masterDb, "SelfNodeTlsCert");
+#ifdef WIN32
+	if (agent->noCertStore != 0 || certfile != NULL)
+#endif
+	{
+		ILibSimpleDataStore_Delete(agent->masterDb, "SelfNodeCert");
+		ILibSimpleDataStore_Delete(agent->masterDb, "SelfNodeTlsCert");
+	}
 	util_freecert(&(agent->selfcert));
 	util_freecert(&(agent->selftlscert));
 
@@ -2287,8 +2353,10 @@ int agent_GenerateCertificates(MeshAgentHostContainer *agent, char* certfile)
 			sprintf_s(rootSubject, sizeof(rootSubject), "CN=%s_Node%s", agent->meshServiceName, (agent->capabilities & MeshCommand_AuthInfo_CapabilitiesMask_RECOVERY) == MeshCommand_AuthInfo_CapabilitiesMask_RECOVERY ? "DiagnosticCertificate" : "Certificate");
 		}
 
-		if (agent->noCertStore == 0 && (agent->certObject = wincrypto_open(TRUE, rootSubject)) != NULL) // Force certificate re-generation
+		if (agent->noCertStore == 0) // Force certificate re-generation
 		{
+			agent->certObject = wincrypto_open(TRUE, rootSubject);
+			if (agent->certObject == NULL) { return -1; }
 			int l;
 			do 
 			{
@@ -2296,9 +2364,16 @@ int agent_GenerateCertificates(MeshAgentHostContainer *agent, char* certfile)
 				l = wincrypto_getcert(&str, agent->certObject);
 				if (l > 0)
 				{
-					util_from_cer(str, l, &(agent->selfcert));
+					if (util_from_cer(str, l, &(agent->selfcert)) == 0) { l = 0; break; }
 					util_keyhash(agent->selfcert, agent->g_selfid);
-					if (((int*)agent->g_selfid)[0] == 0) { wincrypto_close(agent->certObject); agent->certObject = wincrypto_open(1, rootSubject); }
+					if (((int*)agent->g_selfid)[0] == 0)
+					{
+						util_freecert(&(agent->selfcert));
+						wincrypto_close(agent->certObject);
+						agent->certObject = NULL;
+						agent->certObject = wincrypto_open(TRUE, rootSubject);
+						if (agent->certObject == NULL) { l = 0; break; }
+					}
 				}
 			} while (l != 0 && ((int*)agent->g_selfid)[0] == 0); // This removes any chance that the self_id starts with 32 bits of zeros.
 
@@ -2306,11 +2381,24 @@ int agent_GenerateCertificates(MeshAgentHostContainer *agent, char* certfile)
 			{
 				// Generate a new TLS certificate & save it.
 				l = wincrypto_mkCert(agent->certObject, rootSubject, L"CN=localhost", CERTIFICATE_TLS_SERVER, L"hidden", &str);
-				util_from_p12(str, l, "hidden", &(agent->selftlscert));
+				if (l <= 0 || util_from_p12(str, l, "hidden", &(agent->selftlscert)) == 0)
+				{
+					util_free(str);
+					util_freecert(&(agent->selfcert));
+					util_freecert(&(agent->selftlscert));
+					wincrypto_close(agent->certObject);
+					agent->certObject = NULL;
+					return -1;
+				}
+				ILibSimpleDataStore_Delete(agent->masterDb, "SelfNodeCert");
 				ILibSimpleDataStore_PutEx(agent->masterDb, "SelfNodeTlsCert", 15, str, l);
 				util_free(str);
 				return 0;
 			}
+			util_freecert(&(agent->selfcert));
+			wincrypto_close(agent->certObject);
+			agent->certObject = NULL;
+			return -1;
 		} else {
 #endif
 			// Generate a new self-signed root certificate for this node using OpenSSL
@@ -2418,9 +2506,16 @@ int agent_LoadCertificates(MeshAgentHostContainer *agent)
 				l = wincrypto_getcert(&str, agent->certObject);
 				if (l > 0)
 				{
-					util_from_cer(str, l, &(agent->selfcert));
+					if (util_from_cer(str, l, &(agent->selfcert)) == 0) { l = 0; break; }
 					util_keyhash(agent->selfcert, agent->g_selfid);
-					if (((int*)agent->g_selfid)[0] == 0) { wincrypto_close(agent->certObject); agent->certObject = wincrypto_open(TRUE, rootSubject); } // Force generation of a new certificate.
+					if (((int*)agent->g_selfid)[0] == 0)
+					{
+						util_freecert(&(agent->selfcert));
+						wincrypto_close(agent->certObject);
+						agent->certObject = NULL;
+						agent->certObject = wincrypto_open(TRUE, rootSubject); // Force generation of a new certificate.
+						if (agent->certObject == NULL) { l = 0; break; }
+					}
 				}
 			} while (l != 0 && ((int*)agent->g_selfid)[0] == 0); // This removes any chance that the self_id starts with 32 bits of zeros.
 
@@ -2440,15 +2535,21 @@ int agent_LoadCertificates(MeshAgentHostContainer *agent)
 					// Generate a new TLS certificate & save it.
 					util_freecert(&(agent->selftlscert));
 					l = wincrypto_mkCert(agent->certObject, rootSubject, L"CN=localhost", CERTIFICATE_TLS_SERVER, L"hidden", &str);
-					if (l > 0) {
-						util_from_p12(str, l, "hidden", &(agent->selftlscert));
+					if (l > 0 && util_from_p12(str, l, "hidden", &(agent->selftlscert)) != 0)
+					{
 						ILibSimpleDataStore_PutEx(agent->masterDb, "SelfNodeTlsCert", 15, str, l);
+					}
+					else
+					{
+						l = 0;
 					}
 					util_free(str);
 					if (l <= 0) 
 					{
 						// Problem generating the TLS cert, reset everything.
 						ILIBLOGMESSAGEX("Error occured trying to generate a TLS cert that is signed by our root in Cert Store");
+						wincrypto_close(agent->certObject);
+						agent->certObject = NULL;
 						return 1; 
 					} 
 				}
@@ -2466,6 +2567,8 @@ int agent_LoadCertificates(MeshAgentHostContainer *agent)
 				ILIBLOGMESSAGEX("Error opening Microsoft Certificate Store");
 			}
 		}
+		wincrypto_close(agent->certObject);
+		agent->certObject = NULL;
 #endif
 		if(ILibSimpleDataStore_WasCreatedAsNew(agent->masterDb)==0)
 		{
