@@ -50,15 +50,25 @@ function start(updatePath)
     })
     .then(function ()
     {
+        var fs = require('fs');
+        var staging = updatePath + '_staging';
+        var failure = null;
         try
         {
-            require('fs').unlinkSync(updatePath);
-            require('fs').copyFileSync(updatePath + '_unzipped', updatePath);
-            require('fs').unlinkSync(updatePath + '_unzipped');
+            // Replace the installed file only with a completely written sibling (same filesystem); never delete updatePath first
+            fs.copyFileSync(updatePath + '_unzipped', staging);
+            fs.renameSync(staging, updatePath);
         }
         catch(e)
         {
-            ret._rej(e);
+            failure = e;
+            try { fs.unlinkSync(staging); } catch (x) { }
+        }
+        // Cleanup problems must not mask the primary result
+        try { fs.unlinkSync(updatePath + '_unzipped'); } catch (x) { }
+        if (failure != null)
+        {
+            ret._rej(failure);
             return;
         }
         ret._res('done');

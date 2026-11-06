@@ -72,6 +72,11 @@ Here is a list of the possible keys that are currently supported by the agent. N
 
 Many of these values are used by developers and are not typically used in normal use.
 
+### Self-update on Linux, BSD and macOS
+The new executable is moved over the installed one with a single `rename()`, so the installed agent is never deleted or truncated first. If the update file is on another filesystem, it is copied to a temporary file next to the installed executable and that file is renamed into place. The mode of the installed executable is kept. If any step before the replacement fails, the installed executable is left untouched, the stage and `errno` are written to stderr, and the agent is not restarted. Services are restarted by running `service`, `launchctl` or `initctl` directly (no shell), with the service name as one argument. SYSTEMD and PROCD installs exit and rely on the supervisor, and only do so after a successful replacement. The Windows console/tray updater is unchanged.
+
+To test on a disposable instance only, with a test server of your own: remove `disableUpdate` from the `.msh`, set `fakeUpdate=1`, `forceUpdate=1` and `logUpdate=1`, start the agent, then check `grep -F 'SelfUpdate ->' meshagent.log`. `fakeUpdate` and `forceUpdate` set `disableUpdate` when done, so a second start does not update again. Repeat with a read-only destination directory (the old executable and its hash and mode must remain) and with the update file on another filesystem.
+
 ## Special notes for BSD systems
 You'll need to mount procfs, which isn't mounted by default on FreeBSD. Add the following line to /etc/fstab
 ```
