@@ -1815,6 +1815,7 @@ int ILibStun_ProcessStunPacket(void *j, char* buffer, int bufferLength, struct s
 	int isControlling = 0;
 	unsigned long long tiebreakValue = 0;
 	int ignore = 0;
+	int iceSlot;
 
 	// Check the length of the packet & IPv4
 	if (buffer == NULL || bufferLength < 20 || bufferLength > 10000 || remoteInterface->sin6_family != AF_INET) { ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_STUN_ICE, ILibRemoteLogging_Flags_VerbosityLevel_3, "Skipping: Not a STUN Packet (Packet Length/Address Family)"); return 0; }
@@ -2249,34 +2250,43 @@ int ILibStun_ProcessStunPacket(void *j, char* buffer, int bufferLength, struct s
 		return 1;
 	}
 
-	if (IS_SUCCESS_RESP(messageType) && (unsigned char)buffer[8] <= ILibSTUN_MaxSlots)
+	// Read the slot once. An out of range slot, an empty slot, or a stale DTLS index is consumed without touching the arrays.
+	iceSlot = (unsigned char)buffer[8];
+	if (IS_SUCCESS_RESP(messageType) && iceSlot < ILibSTUN_MaxSlots && obj->IceStates[iceSlot] != NULL && obj->IceStates[iceSlot]->dtlsSession >= 0 &&
+		(obj->IceStates[iceSlot]->dtlsSession >= ILibSTUN_MaxSlots || obj->dTlsSessions[obj->IceStates[iceSlot]->dtlsSession] == NULL))
+	{
+		ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_STUN_ICE, ILibRemoteLogging_Flags_VerbosityLevel_1, "Skipping: STUN Response references an invalid DTLS session on IceSlot: %d", iceSlot);
+		return 1;
+	}
+	if (IS_SUCCESS_RESP(messageType) && iceSlot < ILibSTUN_MaxSlots && obj->IceStates[iceSlot] != NULL)
 	{
 		int hx;
+		struct ILibStun_IceState *iceState = obj->IceStates[iceSlot];
 		// This is a STUN response for a STUN packet we sent as a result of an Offer
 
-		if(obj->IceStates[(int)buffer[8]]->dtlsSession < 0 || (obj->IceStates[(int)buffer[8]]->dtlsSession >= 0 && obj->dTlsSessions[obj->IceStates[(int)buffer[8]]->dtlsSession]->state != 1))
+		if(iceState->dtlsSession < 0 || obj->dTlsSessions[iceState->dtlsSession]->state != 1)
 		{
-			ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_STUN_ICE, ILibRemoteLogging_Flags_VerbosityLevel_1, "Received Response to ICE-REQUEST, IceSlot: %d from %s:%u", (int)buffer[8], ILibRemoteLogging_ConvertAddress((struct sockaddr*)remoteInterface), htons(remoteInterface->sin6_port));
+			ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_STUN_ICE, ILibRemoteLogging_Flags_VerbosityLevel_1, "Received Response to ICE-REQUEST, IceSlot: %d from %s:%u", iceSlot, ILibRemoteLogging_ConvertAddress((struct sockaddr*)remoteInterface), htons(remoteInterface->sin6_port));
 		}
 
 		processed = 1;
-		if (obj->IceStates[(int)buffer[8]]->peerHasActiveOffer == 0 && obj->IceStates[(int)buffer[8]]->dtlsSession < 0)		// SlotNumer is encoded as first byte of TransactionID
+		if (iceState->peerHasActiveOffer == 0 && iceState->dtlsSession < 0)		// SlotNumer is encoded as first byte of TransactionID
 		{
 			// We'll only enter this section if we are CONTROLLING, and there is no DTLS session established yet
-			for (hx = 0; hx < obj->IceStates[(int)buffer[8]]->hostcandidatecount; hx++)
+			for (hx = 0; hx < iceState->hostcandidatecount; hx++)
 			{
 				struct sockaddr_in candidateInterface;
 				memset(&candidateInterface, 0, sizeof(struct sockaddr_in));
 				candidateInterface.sin_family = AF_INET;
-				candidateInterface.sin_addr.s_addr = obj->IceStates[(int)buffer[8]]->hostcandidates[hx].addr;
-				candidateInterface.sin_port = obj->IceStates[(int)buffer[8]]->hostcandidates[hx].port;
+				candidateInterface.sin_addr.s_addr = iceState->hostcandidates[hx].addr;
+				candidateInterface.sin_port = iceState->hostcandidates[hx].port;
 
 				// Enumerate the Candidates and make sure this STUN Response came from one of them
 				if (candidateInterface.sin_family == remoteInterface->sin6_family && memcmp(remoteInterface, &candidateInterface, INET_SOCKADDR_LENGTH(remoteInterface->sin6_family)) == 0)
 				{
 					// We have a matching ICE Candidate and STUN Response
 					ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_STUN_ICE, ILibRemoteLogging_Flags_VerbosityLevel_1, "...Candidate Match [%s:%u]", ILibRemoteLogging_ConvertAddress((struct sockaddr*)remoteInterface), htons(remoteInterface->sin6_port));
-					obj->IceStates[(int)buffer[8]]->hostcandidateResponseFlag[hx] = 1;
+					iceState->hostcandidateResponseFlag[hx] = 1;
 					break;
 				}
 			}
@@ -2318,7 +2328,7 @@ int ILibStun_ProcessStunPacket(void *j, char* buffer, int bufferLength, struct s
 		//	}
 		//}
 	}
-	if (IS_SUCCESS_RESP(messageType) && (((unsigned char)buffer[8] ^ 0x80) < ILibSTUN_MaxSlots))
+	if (IS_SUCCESS_RESP(messageType) && (((unsigned char)buffer[8] ^ 0x80) < ILibSTUN_MaxSlots) && obj->dTlsSessions[(unsigned char)buffer[8] ^ 0x80] != NULL)
 	{
 		// This is an encoded DTLS Session Slot #
 		int SessionSlot = (unsigned char)buffer[8] ^ 0x80;
@@ -3131,6 +3141,10 @@ ILibTransport_DoneState ILibStun_SendDtls(struct ILibStun_Module *obj, int sessi
 	return r;
 }
 
+#ifdef ILIB_NATIVE_TESTS
+// Native tests install a capture function to observe the outbound packet without a DTLS session
+static ILibTransport_DoneState (*ILibNativeTest_SctpCapture)(char* buffer, int bufferLength) = NULL;
+#endif
 // This method assumes the buffer has 12 byte available for the header.
 ILibTransport_DoneState ILibStun_SendSctpPacket(struct ILibStun_Module *obj, int session, char* buffer, int bufferLength)
 {
@@ -3145,6 +3159,9 @@ ILibTransport_DoneState ILibStun_SendSctpPacket(struct ILibStun_Module *obj, int
 	// Compute and put the CRC at the right place
 	ILibUnaligned_Write32(buffer + 8, 0);
 	ILibUnaligned_Write32(buffer + 8, crc32c(0, (unsigned char*)buffer, (uint32_t)bufferLength));
+#ifdef ILIB_NATIVE_TESTS
+	if (ILibNativeTest_SctpCapture != NULL) { return(ILibNativeTest_SctpCapture(buffer, bufferLength)); }
+#endif
 
 	ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_4, "SCTP[%d] (%d): Send", session, bufferLength);
 	
@@ -3508,7 +3525,7 @@ void ILibStun_SctpProcessStreamData(struct ILibStun_Module *obj, int session, un
 		ILibSCTP_StreamAttributes attributes;
 		attributes.Raw = ILibSparseArray_Get(obj->dTlsSessions[session]->DataChannelMetaDeta, streamId);
 
-		switch(data[0])
+		switch(datalen >= 1 ? (int)(unsigned char)data[0] : -1)
 		{
 			case 0x02: // WebRTC Data Channel Protocol: DATA_CHANNEL_ACK				
 				if((attributes.Data.StatusFlags & ILibSCTP_StreamAttributesData_Assigned_Status_WAITING_FOR_ACK) == ILibSCTP_StreamAttributesData_Assigned_Status_WAITING_FOR_ACK)
@@ -3528,13 +3545,19 @@ void ILibStun_SctpProcessStreamData(struct ILibStun_Module *obj, int session, un
 				{
 					// Respond with DATA_CHANNEL_ACK
 					char DATA_CHANNEL_ACK = 0x02;
-					char *channelName = data + 12;
-					int channelNameLength = (int)ntohs(((unsigned short*)data)[4]);
+					char *channelName = datalen >= 12 ? data + 12 : NULL;
+					int channelNameLength = datalen >= 12 ? (int)ntohs(ILibUnaligned_Read16(data + 8)) : 0;
+					int protocolLength = datalen >= 12 ? (int)ntohs(ILibUnaligned_Read16(data + 10)) : 0;
 					int sendAck = 1;
 					ILibSCTP_StreamAttributes_Data attributesData;		
 
-					channelName[channelNameLength] = 0;
-					ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_1, "Data Channel Open request on session: %u for StreamId: %u [%s]", session, streamId, channelName);
+					// The label and protocol must lie inside the message. The message is borrowed, so it is never written to.
+					if (datalen < 12 || channelNameLength > datalen - 12 || protocolLength > datalen - 12 - channelNameLength)
+					{
+						ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_1, "Data Channel Open request on session: %u for StreamId: %u is malformed", session, streamId);
+						break;
+					}
+					ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_1, "Data Channel Open request on session: %u for StreamId: %u [%.*s]", session, streamId, channelNameLength, channelName);
 
 					if((attributes.Data.StatusFlags & ILibSCTP_StreamAttributesData_Assigned_Status_ASSIGNED) == ILibSCTP_StreamAttributesData_Assigned_Status_ASSIGNED)
 					{
@@ -3590,7 +3613,7 @@ void ILibStun_SctpProcessStreamData(struct ILibStun_Module *obj, int session, un
 					}
 
 					ILibSpinLock_UnLock(&(obj->dTlsSessions[session]->Lock));
-					if (obj->OnWebRTCDataChannel != NULL) { sendAck = obj->OnWebRTCDataChannel(obj, obj->dTlsSessions[session], streamId, data + 12, channelNameLength); }
+					if (obj->OnWebRTCDataChannel != NULL) { sendAck = obj->OnWebRTCDataChannel(obj, obj->dTlsSessions[session], streamId, channelName, channelNameLength); }
 					ILibSpinLock_Lock(&(obj->dTlsSessions[session]->Lock));
 
 					//if (sendAck == 0)
@@ -4327,6 +4350,128 @@ void ILibSCTP_ReorderChunks(struct ILibStun_Module *obj, int sessionID, char *bu
 	}
 }
 // Main RFC specification: http://tools.ietf.org/html/rfc4960
+// Validates one 4 byte header TLV (SCTP chunk, parameter, or error cause) that starts at p with 'remaining' bytes left.
+// 'declared' receives the declared length. 'advance' receives the padded length, clipped to what is left, because the final TLV may omit its padding.
+static int ILibSctp_CheckTLV(const char *p, size_t remaining, size_t *declared, size_t *advance)
+{
+	size_t len;
+	if (remaining < 4) { return(0); }
+	len = (size_t)ntohs(ILibUnaligned_Read16(p + 2));
+	if (len < 4 || len > remaining) { return(0); }
+	*declared = len;
+	*advance = FOURBYTEBOUNDARY(len) > remaining ? remaining : FOURBYTEBOUNDARY(len);
+	return(1);
+}
+
+// Validates every parameter of a RECONFIG chunk. 'p' points at the first parameter, which is at wire offset 4 of the chunk.
+static int ILibSctp_ValidateReconfigParameters(const char *p, size_t length)
+{
+	size_t off = 0, plen, advance;
+	while (off < length)
+	{
+		if (!ILibSctp_CheckTLV(p + off, length - off, &plen, &advance)) { return(0); }
+		switch (ntohs(ILibUnaligned_Read16(p + off)))
+		{
+			case SCTP_RECONFIG_TYPE_OUTGOING_SSN_RESET_REQUEST:
+				if (plen < 16 || ((plen - 16) % 2) != 0) { return(0); }
+				break;
+			case SCTP_RECONFIG_TYPE_INCOMING_SSN_RESET_REQUEST:
+				if (plen < 8 || ((plen - 8) % 2) != 0) { return(0); }
+				break;
+			case SCTP_RECONFIG_TYPE_RECONFIGURATION_RESPONSE:
+				if (plen < 12) { return(0); }
+				break;
+			default:
+				break;
+		}
+		off += advance;
+	}
+	return(1);
+}
+
+// Validates the optional parameters of an INIT/INIT-ACK chunk, which follow its 20 fixed bytes.
+static int ILibSctp_ValidateInitParameters(const char *chunk, size_t chunksize)
+{
+	size_t off = 20, plen, advance;
+	while (off < chunksize)
+	{
+		if (!ILibSctp_CheckTLV(chunk + off, chunksize - off, &plen, &advance)) { return(0); }
+		off += advance;
+	}
+	return(1);
+}
+
+// Validates the error causes of an ABORT chunk, which follow its 4 byte header.
+static int ILibSctp_ValidateAbortCauses(const char *chunk, size_t chunksize)
+{
+	size_t off = 4, plen, advance;
+	while (off < chunksize)
+	{
+		if (!ILibSctp_CheckTLV(chunk + off, chunksize - off, &plen, &advance)) { return(0); }
+		off += advance;
+	}
+	return(1);
+}
+
+// Side-effect free validation of every chunk extent, and the nested fields each chunk subtype reads, in an SCTP packet.
+// Returns 1 when the whole chunk list is structurally sound. No state may be mutated before this returns 1.
+static int ILibSctp_ValidatePacketExtents(const char *buffer, int bufferLength)
+{
+	size_t ptr = 12, total, chunksize, advance;
+	if (buffer == NULL || bufferLength < 12) { return(0); }
+	total = (size_t)bufferLength;
+
+	while (total - ptr >= 4) // Fewer than 4 trailing bytes are alignment padding
+	{
+		const char *chunk = buffer + ptr;
+		if (!ILibSctp_CheckTLV(chunk, total - ptr, &chunksize, &advance)) { return(0); }
+
+		switch ((unsigned char)chunk[0])
+		{
+			case RCTP_CHUNK_TYPE_RECONFIG:
+				if (!ILibSctp_ValidateReconfigParameters(chunk + 4, chunksize - 4)) { return(0); }
+				break;
+			case RCTP_CHUNK_TYPE_INIT:
+			case RCTP_CHUNK_TYPE_INITACK:
+				if (chunksize < 20 || !ILibSctp_ValidateInitParameters(chunk, chunksize)) { return(0); }
+				break;
+			case RCTP_CHUNK_TYPE_SACK:
+			{
+				size_t gaps, duplicates, available, i;
+				if (chunksize < 16) { return(0); }
+				gaps = (size_t)ntohs(ILibUnaligned_Read16(chunk + 12));
+				duplicates = (size_t)ntohs(ILibUnaligned_Read16(chunk + 14));
+				available = (chunksize - 16) / 4;
+				if (gaps > available) { return(0); }
+				available -= gaps;
+				if (duplicates > available) { return(0); }
+				for (i = 0; i < gaps; ++i)
+				{
+					// A gap block must not end before it starts
+					if (ntohs(ILibUnaligned_Read16(chunk + 16 + (i * 4))) > ntohs(ILibUnaligned_Read16(chunk + 18 + (i * 4)))) { return(0); }
+				}
+				break;
+			}
+			case RCTP_CHUNK_TYPE_DATA:
+				if (chunksize < 16) { return(0); }
+				break;
+			case RCTP_CHUNK_TYPE_COOKIEECHO:
+				if (chunksize < 12) { return(0); }
+				break;
+			case RCTP_CHUNK_TYPE_ABORT:
+				if (!ILibSctp_ValidateAbortCauses(chunk, chunksize)) { return(0); }
+				break;
+			case RCTP_CHUNK_TYPE_FWDTSN:
+				if (chunksize < 8 || ((chunksize - 8) % 4) != 0) { return(0); }
+				break;
+			default:
+				break;
+		}
+		ptr += advance;
+	}
+	return(1);
+}
+
 void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* buffer, int bufferLength)
 {
 	ILibSCTP_ChunkHeader *chunkHdr;
@@ -4334,12 +4479,12 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 	unsigned int crc;
 	int ptr = 12, stop = 0;
 	int* rptr = NULL;
-	struct ILibStun_dTlsSession* o = obj->dTlsSessions[session];
+	struct ILibStun_dTlsSession* o = NULL;
 	int rttCalculated = 0;
 	ILibSCTP_SackStatus sentsack = ILibSCTP_SackStatus_NotSent;
 
 	// Setup the session
-	if (bufferLength < 12 || o == NULL) return;
+	if (bufferLength < 12 || session < 0 || session >= ILibSTUN_MaxSlots || (o = obj->dTlsSessions[session]) == NULL) return;
 
 #ifdef _WEBRTCDEBUG
 	// Simulated Inbound Packet Loss
@@ -4350,6 +4495,9 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 	crc = ((unsigned int*)buffer)[2];
 	((unsigned int*)buffer)[2] = 0;
 	if (crc != crc32c(0, (unsigned char*)buffer, (uint32_t)bufferLength)) return;
+
+	// Validate every chunk before any session state is touched, so a malformed later chunk cannot leave a half-processed request
+	if (!ILibSctp_ValidatePacketExtents(buffer, bufferLength)) return;
 
 	if (o->freshnessTimestampStart != 0)
 	{
@@ -4403,11 +4551,24 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 
 				ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_1, "SCTP: %d received [RECONFIG]", session);
 
-				while((bytesProcessed + 4 )< chunkLen)
+				while((bytesProcessed + 4) <= ((int)chunkLen - 4))
 				{
-					hdr = (ILibSCTP_Reconfig_Parameter_Header*)((char*)&recon->reconfigurationParameter + bytesProcessed);
+					// Parameters start at wire offset 4 of the chunk (the struct member is a placeholder, not a wire field)
+					hdr = (ILibSCTP_Reconfig_Parameter_Header*)((char*)recon + 4 + bytesProcessed);
 					hdrLen = ntohs(hdr->parameterLength);
+					if (hdrLen < 4 || hdrLen > ((int)chunkLen - 4 - bytesProcessed)) { break; }
 
+					// Worst case output for this parameter: its response plus a request, plus the stored pending request at the tail of rpacket.
+					// Never write a header or stream entry that would not fit.
+					if (ntohs(hdr->parameterType) == SCTP_RECONFIG_TYPE_OUTGOING_SSN_RESET_REQUEST || ntohs(hdr->parameterType) == SCTP_RECONFIG_TYPE_INCOMING_SSN_RESET_REQUEST)
+					{
+						size_t need = (size_t)*rptr + 4 + (size_t)outOffset + sizeof(ILibSCTP_Reconfig_Response) + FOURBYTEBOUNDARY((size_t)hdrLen + 8) + FOURBYTEBOUNDARY((size_t)hdrLen + 16);
+						if (*rptr < 0 || need > (size_t)o->rpacketsize)
+						{
+							ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_1, "...RECONFIG response would not fit, dropping remaining parameters");
+							break;
+						}
+					}
 					switch(ntohs(hdr->parameterType))
 					{
 						case SCTP_RECONFIG_TYPE_OUTGOING_SSN_RESET_REQUEST: // Outgoing SSN Reset
@@ -4674,10 +4835,11 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 				int chunkIndex;
 				int tmpval1, tmpval2, tmpval3;
 
-				while (chunksize - varLen > 20)
+				while (chunksize - 20 - varLen >= 4)
 				{
 					SCTP_INIT_PARAMS optionalParam = (SCTP_INIT_PARAMS)ntohs(((unsigned short*)(buffer + ptr + 20 + varLen))[0]);
 					tLen = ntohs(((unsigned short*)(buffer + ptr + 20 + varLen))[1]);
+					if (tLen < 4 || tLen > chunksize - 20 - varLen) { break; }
 					switch (optionalParam)
 					{
 					case SCTP_INIT_PARAM_UNRELIABLE_STREAM:
@@ -4693,6 +4855,8 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 					case SCTP_INIT_PARAM_STATE_COOKIE:
 						cookie = (char*)(buffer + ptr + 20 + varLen + 4);
 						cookieLen = tLen - 4;
+						// The echoed chunk is a 4 byte header plus the padded cookie. It must fit in the remaining response space.
+						if (*rptr < 0 || 4 + FOURBYTEBOUNDARY(tLen) > 4096 - *rptr) { break; }
 						ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_1, "...Received Cookie: %s", ILibRemoteLogging_ConvertToHex(cookie, cookieLen));
 						
 						tmpval1 = *rptr;
@@ -4742,10 +4906,11 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 				unsigned short tLen = 0;
 				int chunkIndex;
 
-				while(chunksize - varLen > 20)
-				{				
+				while (chunksize - 20 - varLen >= 4)
+				{
 					SCTP_INIT_PARAMS optionalParam = (SCTP_INIT_PARAMS)ntohs(((unsigned short*)(buffer+ptr+20 + varLen))[0]);
-					tLen = ntohs(((unsigned short*)(buffer+ptr+20+varLen))[1]);					
+					tLen = ntohs(((unsigned short*)(buffer+ptr+20+varLen))[1]);
+					if (tLen < 4 || tLen > chunksize - 20 - varLen) { break; }
 					switch(optionalParam)
 					{
 						case SCTP_INIT_PARAM_UNRELIABLE_STREAM:
@@ -5169,9 +5334,12 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 			// Echo back the heartbeat
 			RCTPDEBUG(printf("RCTP_CHUNK_TYPE_HEARTBEAT, Size=%d\r\n", chunksize);)
 			o->timervalue = 0;
-			ILibStun_AddSctpChunkHeader(rpacket, *rptr, RCTP_CHUNK_TYPE_HEARTBEATACK, 0, chunksize);
-			memcpy_s(rpacket + *rptr + 4, 4092 - *rptr, buffer + ptr + 4, chunksize - 4);
-			*rptr += FOURBYTEBOUNDARY(chunksize);
+			if (*rptr >= 0 && FOURBYTEBOUNDARY(chunksize) <= 4096 - *rptr)
+			{
+				ILibStun_AddSctpChunkHeader(rpacket, *rptr, RCTP_CHUNK_TYPE_HEARTBEATACK, 0, chunksize);
+				memcpy_s(rpacket + *rptr + 4, 4092 - *rptr, buffer + ptr + 4, chunksize - 4);
+				*rptr += FOURBYTEBOUNDARY(chunksize);
+			}
 			ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_3, "SCTP: %d Received [HEARTBEAT/%u]", session, ntohs(chunkHdr->chunkLength));
 			break;
 		case RCTP_CHUNK_TYPE_HEARTBEATACK:
@@ -5180,21 +5348,24 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 			break;
 		case RCTP_CHUNK_TYPE_ABORT:
 			{
-				unsigned short len = ntohs(chunkHdr->chunkLength) - 4;
-				unsigned short start = 0;
+				int len = (int)chunksize - 4;
+				int start = 0;
 				ILibSpinLock_UnLock(&(o->Lock));
 
-				while(start < len)
+				while(start + 4 <= len)
 				{
 					ILibSCTP_ErrorCause_Header *cause = (ILibSCTP_ErrorCause_Header*)(chunkHdr->chunkData + start);
-					unsigned short causeLen = FOURBYTEBOUNDARY(ntohs(cause->CauseLength));
+					int rawCauseLen = (int)ntohs(cause->CauseLength);
+					int causeLen;
+					if (rawCauseLen < 4 || rawCauseLen > len - start) { break; }
+					causeLen = FOURBYTEBOUNDARY(rawCauseLen);
 					ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_1, "SCTP: %d Received [ABORT:%u/%s]", session, ntohs(cause->CauseCode), SCTP_ERROR_CAUSE_TO_STRING(cause));
 					if(ntohs(cause->CauseCode)==SCTP_ERROR_CAUSE_CODE_PROTOCOL_VIOLATION)
 					{
-						ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_1, "...%s", cause->CauseInformation);
+						ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_1, "...%.*s", rawCauseLen - 4, cause->CauseInformation);
 					}
 					start += causeLen;
-				}				
+				}
 				ILibStun_SctpDisconnect(obj, session);
 				return;
 			}
@@ -5227,7 +5398,7 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 		{
 			ILibSCTP_FwdTSNPayload *fdata = (ILibSCTP_FwdTSNPayload*)(buffer + ptr);
 			int i;
-			int len = (htons(fdata->length) - 8) / 4;
+			int len = ((int)chunksize - 8) / 4;
 			void *holding;
 			unsigned int NewTSN = ntohl(fdata->NewTSN);
 			ILibSCTP_DataPayload *data;
@@ -5242,7 +5413,7 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 			
 			for (i = 0; i < len; ++i)
 			{
-				acc = (ILibSCTP_Accumulator*)ILibSparseArray_Get(o->DataAccumulator, ntohl(fdata->SkippedStreams[i].StreamNumber));
+				acc = (ILibSCTP_Accumulator*)ILibSparseArray_Get(o->DataAccumulator, ntohs(ILibUnaligned_Read16((char*)fdata + 8 + (i * 4)))); // Each skipped stream entry is a 16 bit stream and a 16 bit sequence
 				if (acc != NULL) { acc->bufferPtr = -1; } // If an accumulator was created, reset the bufferPtr to abort the Re-Assembly
 			}
 
@@ -5589,12 +5760,54 @@ void ILibWebRTC_OpenDataChannel(void *WebRTCModule, unsigned short streamId, cha
 	free(buffer);
 }
 
-void ILibWebRTC_CloseDataChannel_ALL_Ex(ILibSparseArray sender, int index, void *data, void* user)
+typedef struct ILibWebRTC_ChannelIdCollector
+{
+	size_t count;
+	size_t capacity;
+	unsigned short *ids;
+}ILibWebRTC_ChannelIdCollector;
+
+void ILibWebRTC_CloseDataChannel_ALL_Count(ILibSparseArray sender, int index, void *data, void* user)
 {
 	UNREFERENCED_PARAMETER(sender);
 	UNREFERENCED_PARAMETER(data);
+	UNREFERENCED_PARAMETER(index);
 
-	((unsigned short*)user)[++((unsigned short*)user)[0]] = (unsigned short)index;
+	++((ILibWebRTC_ChannelIdCollector*)user)->count;
+}
+void ILibWebRTC_CloseDataChannel_ALL_Ex(ILibSparseArray sender, int index, void *data, void* user)
+{
+	ILibWebRTC_ChannelIdCollector *collector = (ILibWebRTC_ChannelIdCollector*)user;
+	UNREFERENCED_PARAMETER(sender);
+	UNREFERENCED_PARAMETER(data);
+
+	if (collector->count < collector->capacity) { collector->ids[collector->count++] = (unsigned short)index; }
+}
+
+// Collects the stream IDs of every entry in 'channels' into a newly allocated array, then destroys 'channels'.
+// Returns the number of IDs, or -1 if there are more entries than the close API can express. The caller frees *ids, which is never NULL on success.
+static int ILibWebRTC_CollectChannelIdsAndDestroy(ILibSparseArray channels, unsigned short **ids)
+{
+	ILibWebRTC_ChannelIdCollector collector;
+	collector.count = 0;
+	collector.capacity = 0;
+	collector.ids = NULL;
+	*ids = NULL;
+
+	ILibSparseArray_Enumerate(channels, &ILibWebRTC_CloseDataChannel_ALL_Count, &collector);
+	if (collector.count > (size_t)INT_MAX || collector.count > SIZE_MAX / sizeof(unsigned short) - 1)
+	{
+		ILibSparseArray_Destroy(channels);
+		return(-1);
+	}
+
+	collector.capacity = collector.count;
+	collector.count = 0;
+	if ((collector.ids = (unsigned short*)malloc((collector.capacity + 1) * sizeof(unsigned short))) == NULL) { ILIBCRITICALEXIT(254); }
+
+	ILibSparseArray_DestroyEx(channels, &ILibWebRTC_CloseDataChannel_ALL_Ex, &collector);
+	*ids = collector.ids;
+	return((int)collector.count);
 }
 //! Close all Data Channels associated with a Peer Connection
 /*!
@@ -5603,15 +5816,15 @@ void ILibWebRTC_CloseDataChannel_ALL_Ex(ILibSparseArray sender, int index, void 
 void ILibWebRTC_CloseDataChannel_ALL(void *WebRTCModule)
 {
 	struct ILibStun_dTlsSession* obj = (struct ILibStun_dTlsSession*)WebRTCModule;
-	unsigned short ids[1024];
+	unsigned short *ids = NULL;
+	int count;
 
 	//ILibWebRTC_CloseDataChannelEx(obj, NULL, 0); //This is temporarily commented out, as I filed a bug against Chrome and Firefox to properly support this required behavior
 	
 	ILibSparseArray channels = ILibSparseArray_Move(obj->DataChannelMetaDeta);
-	ids[0] = 0;
-
-	ILibSparseArray_DestroyEx(channels, &ILibWebRTC_CloseDataChannel_ALL_Ex, (void*)ids);	
-	ILibWebRTC_CloseDataChannelEx(obj, ids+1, ids[0]);
+	count = ILibWebRTC_CollectChannelIdsAndDestroy(channels, &ids);
+	if (count >= 0) { ILibWebRTC_CloseDataChannelEx(obj, ids, count); }
+	if (ids != NULL) { free(ids); }
 }
 
 ILibWebRTC_DataChannel_CloseStatus ILibWebRTC_CloseDataChannelEx2(void *WebRTCModule, unsigned short *streamIds, int streamIdLength)
@@ -5974,6 +6187,7 @@ void ILibStun_OnUDP(ILibAsyncUDPSocket_SocketModule socketModule, char* buffer, 
 	if (socketModule == NULL && remoteInterface->sin6_family == 0)
 	{
 		existingSession = (int)remoteInterface->sin6_port;
+		if (existingSession < 0 || existingSession >= ILibSTUN_MaxSlots || obj->dTlsSessions[existingSession] == NULL) { return; }
 		remoteInterface = obj->dTlsSessions[existingSession]->remoteInterface;
 	}
 
@@ -6361,6 +6575,9 @@ void ILibWebRTC_OnTurnChannelData(ILibTURN_ClientModule turnModule, unsigned sho
 {
 	void* stunModule = ILibTURN_GetTag(turnModule);
 	struct sockaddr_in6 fakeAddress;
+
+	// In this mapping the TURN channel number is the DTLS session slot
+	if (channelNumber >= ILibSTUN_MaxSlots) { return; }
 
 	fakeAddress.sin6_family = 0;
 	fakeAddress.sin6_port = channelNumber;
@@ -6774,9 +6991,180 @@ int ILibTURN_GetAttributeCount(char* buffer, int offset, int length, STUN_ATTRIB
 
 void ILibTURN_GenerateIntegrityKey(char* username, char* realm, char* password, char* integrityKey)
 {
-	char key[128];
-	int keyLen = sprintf_s(key, 128, "%s:%s:%s", username, realm, password);
-	util_md5(key, keyLen, integrityKey);
+	// MD5("username:realm:password"), hashed incrementally so no credential length can overflow a staging buffer
+	MD5_CTX c;
+	MD5_Init(&c);
+	if (username != NULL) { MD5_Update(&c, username, strlen(username)); }
+	MD5_Update(&c, ":", 1);
+	if (realm != NULL) { MD5_Update(&c, realm, strlen(realm)); }
+	MD5_Update(&c, ":", 1);
+	if (password != NULL) { MD5_Update(&c, password, strlen(password)); }
+	MD5_Final((unsigned char*)integrityKey, &c);
+}
+
+// Adds the extent of one STUN attribute (4 byte header, plus the value padded to a 4 byte boundary) to the size of a STUN message body.
+// Returns 0, leaving *body unchanged, if the value length cannot be encoded or the body would not fit the 16 bit STUN length field.
+static int ILibTURN_AddBodySize(size_t *body, int valueLength)
+{
+	size_t extent;
+	if (valueLength < 0 || valueLength > 0xFFFF) { return(0); }
+	extent = 4 + (size_t)FOURBYTEBOUNDARY(valueLength);
+	if (extent > 0xFFFF - *body) { return(0); }
+	*body += extent;
+	return(1);
+}
+
+// Size of the XOR-*-ADDRESS value that ILibTURN_CreateXORMappedAddress produces for this endpoint
+static int ILibTURN_XorAddressLength(struct sockaddr_in6 *endpoint)
+{
+	switch (endpoint->sin6_family)
+	{
+		case AF_INET: return(8);
+		case AF_INET6: return(20);
+		default: return(0);
+	}
+}
+
+// Allocates a packet of exactly the 20 byte header plus 'body' bytes
+static char* ILibTURN_AllocatePacket(size_t body)
+{
+	char *packet = (char*)malloc(20 + body);
+	if (packet == NULL) { ILIBCRITICALEXIT(254); }
+	return(packet);
+}
+
+// The Build functions return an exactly sized packet that the caller must free, or NULL if the inputs cannot be encoded.
+static char* ILibTURN_BuildAllocateRetry(struct ILibTURN_TurnClientObject *turn, char *transactionID, char transport, char *nonce, int nonceLen, char *realm, int realmLen, int *packetLen)
+{
+	size_t body = 0;
+	char Transport[4];
+	char integrityKey[16];
+	char *packet;
+	int ptr;
+
+	if (!ILibTURN_AddBodySize(&body, 4) || !ILibTURN_AddBodySize(&body, nonceLen) || !ILibTURN_AddBodySize(&body, realmLen) || !ILibTURN_AddBodySize(&body, turn->usernameLen) || !ILibTURN_AddBodySize(&body, 20) || !ILibTURN_AddBodySize(&body, 4)) { return(NULL); }
+	packet = ILibTURN_AllocatePacket(body);
+
+	ILibTURN_GenerateIntegrityKey(turn->username, turn->currentRealm, turn->password, integrityKey);
+	memset(Transport, 0, sizeof(Transport));
+	Transport[0] = transport;
+
+	ptr = ILibTURN_GenerateStunFormattedPacketHeader(packet, TURN_ALLOCATE, transactionID);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_REQUESTED_TRANSPORT, Transport, 4);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_NONCE, nonce, nonceLen);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_REALM, realm, realmLen);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_USERNAME, turn->username, turn->usernameLen);
+	ptr += ILibStun_AddMessageIntegrityAttr(packet, ptr, integrityKey, 16);
+	ptr += ILibStun_AddFingerprint(packet, ptr);
+
+	*packetLen = ptr;
+	return(packet);
+}
+
+static char* ILibTURN_BuildRefresh(struct ILibTURN_TurnClientObject *turn, char *transactionID, int *packetLen)
+{
+	size_t body = 0;
+	char integrityKey[16];
+	char *packet;
+	int ptr;
+
+	if (!ILibTURN_AddBodySize(&body, turn->usernameLen) || !ILibTURN_AddBodySize(&body, turn->currentRealmLen) || !ILibTURN_AddBodySize(&body, turn->currentNonceLen) || !ILibTURN_AddBodySize(&body, 20) || !ILibTURN_AddBodySize(&body, 4)) { return(NULL); }
+	packet = ILibTURN_AllocatePacket(body);
+
+	ILibTURN_GenerateIntegrityKey(turn->username, turn->currentRealm, turn->password, integrityKey);
+	ptr = ILibTURN_GenerateStunFormattedPacketHeader(packet, TURN_REFRESH, transactionID);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_USERNAME, turn->username, turn->usernameLen);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_REALM, turn->currentRealm, turn->currentRealmLen);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_NONCE, turn->currentNonce, turn->currentNonceLen);
+	ptr += ILibStun_AddMessageIntegrityAttr(packet, ptr, integrityKey, 16);
+	ptr += ILibStun_AddFingerprint(packet, ptr);
+
+	*packetLen = ptr;
+	return(packet);
+}
+
+static char* ILibTURN_BuildCreatePermission(struct ILibTURN_TurnClientObject *turn, struct sockaddr_in6* permissions, int permissionsLength, char *transactionID, int *packetLen)
+{
+	size_t body = 0;
+	char integrityKey[16];
+	char peer[20];
+	char *packet;
+	int ptr, peerLen, i;
+
+	if (permissionsLength < 0 || (permissionsLength > 0 && permissions == NULL)) { return(NULL); }
+	for (i = 0; i < permissionsLength; ++i)
+	{
+		if (!ILibTURN_AddBodySize(&body, ILibTURN_XorAddressLength(&(permissions[i])))) { return(NULL); }
+	}
+	if (!ILibTURN_AddBodySize(&body, turn->usernameLen) || !ILibTURN_AddBodySize(&body, turn->currentRealmLen) || !ILibTURN_AddBodySize(&body, turn->currentNonceLen) || !ILibTURN_AddBodySize(&body, 20) || !ILibTURN_AddBodySize(&body, 4)) { return(NULL); }
+	packet = ILibTURN_AllocatePacket(body);
+
+	ILibTURN_GenerateIntegrityKey(turn->username, turn->currentRealm, turn->password, integrityKey);
+	ptr = ILibTURN_GenerateStunFormattedPacketHeader(packet, TURN_CREATE_PERMISSION, transactionID);
+	for (i = 0; i < permissionsLength; ++i)
+	{
+		ILibRemoteLogging_printf(ILibChainGetLogger(turn->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_STUN_ICE, ILibRemoteLogging_Flags_VerbosityLevel_1, "TURN: Creating Permission for %s", ILibRemoteLogging_ConvertAddress((struct sockaddr*)&(permissions[i])));
+		peerLen = ILibTURN_CreateXORMappedAddress(&(permissions[i]), peer, transactionID);
+		ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_XOR_PEER_ADDRESS, peer, peerLen);
+	}
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_USERNAME, turn->username, turn->usernameLen);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_REALM, turn->currentRealm, turn->currentRealmLen);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_NONCE, turn->currentNonce, turn->currentNonceLen);
+	ptr += ILibStun_AddMessageIntegrityAttr(packet, ptr, integrityKey, 16);
+	ptr += ILibStun_AddFingerprint(packet, ptr);
+
+	*packetLen = ptr;
+	return(packet);
+}
+
+static char* ILibTURN_BuildSendIndication(struct sockaddr_in6* remotePeer, char *data, int length, char *transactionID, int *packetLen)
+{
+	size_t body = 0;
+	char Address[20];
+	char *packet;
+	int ptr, AddressLen;
+
+	if (!ILibTURN_AddBodySize(&body, ILibTURN_XorAddressLength(remotePeer)) || !ILibTURN_AddBodySize(&body, length) || !ILibTURN_AddBodySize(&body, 4)) { return(NULL); }
+	packet = ILibTURN_AllocatePacket(body);
+
+	ptr = ILibTURN_GenerateStunFormattedPacketHeader(packet, TURN_SEND, transactionID);
+	AddressLen = ILibTURN_CreateXORMappedAddress(remotePeer, Address, transactionID);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_XOR_PEER_ADDRESS, Address, AddressLen);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_DATA, data, length);
+	ptr += ILibStun_AddFingerprint(packet, ptr);
+
+	*packetLen = ptr;
+	return(packet);
+}
+
+static char* ILibTURN_BuildChannelBinding(struct ILibTURN_TurnClientObject *turn, unsigned short channelNumber, struct sockaddr_in6* remotePeer, char *transactionID, int *packetLen)
+{
+	size_t body = 0;
+	char Peer[20];
+	char IntegrityKey[16];
+	char Channel[4];
+	char *packet;
+	int ptr, PeerLen;
+
+	if (!ILibTURN_AddBodySize(&body, ILibTURN_XorAddressLength(remotePeer)) || !ILibTURN_AddBodySize(&body, 4) || !ILibTURN_AddBodySize(&body, turn->usernameLen) || !ILibTURN_AddBodySize(&body, turn->currentRealmLen) || !ILibTURN_AddBodySize(&body, turn->currentNonceLen) || !ILibTURN_AddBodySize(&body, 20) || !ILibTURN_AddBodySize(&body, 4)) { return(NULL); }
+	packet = ILibTURN_AllocatePacket(body);
+
+	PeerLen = ILibTURN_CreateXORMappedAddress(remotePeer, Peer, transactionID);
+	ILibTURN_GenerateIntegrityKey(turn->username, turn->currentRealm, turn->password, IntegrityKey);
+	ILibUnaligned_Write16(Channel, htons(channelNumber ^ 0x4000));
+	ILibUnaligned_Write16(Channel + 2, 0);
+
+	ptr = ILibTURN_GenerateStunFormattedPacketHeader(packet, TURN_CHANNEL_BIND, transactionID);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_XOR_PEER_ADDRESS, Peer, PeerLen);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, TURN_CHANNEL_NUMBER, Channel, 4);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_USERNAME, turn->username, turn->usernameLen);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_REALM, turn->currentRealm, turn->currentRealmLen);
+	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_NONCE, turn->currentNonce, turn->currentNonceLen);
+	ptr += ILibStun_AddMessageIntegrityAttr(packet, ptr, IntegrityKey, 16);
+	ptr += ILibStun_AddFingerprint(packet, ptr);
+
+	*packetLen = ptr;
+	return(packet);
 }
 
 // integrity must be at least 20 in size
@@ -7016,12 +7404,9 @@ void ILibTURN_ProcessStunFormattedPacket(struct ILibTURN_TurnClientObject *turn,
 				//
 				char* nonce;
 				char* realm;
-				int nonceLen, realmLen, inputKeyLen, packetPtr;
-				char inputKey[128];
-				char outputKey[16];
-				char packet[256];
+				int nonceLen, realmLen, packetLen;
+				char* packet;
 				char NewTransactionID[12];
-				char Transport[4];
 				ILibTURN_TransportTypes transport;
 
 				if (ILibHasEntry(turn->transactionData, TransactionID, 12))
@@ -7041,25 +7426,21 @@ void ILibTURN_ProcessStunFormattedPacket(struct ILibTURN_TurnClientObject *turn,
 					turn->currentRealm[realmLen] = 0;
 					turn->currentRealmLen = realmLen;
 
-					inputKeyLen = sprintf_s(inputKey, 128, "%s:%s:%s", turn->username, turn->currentRealm, turn->password);
-
-					util_md5(inputKey, inputKeyLen, outputKey);
 					util_random(12, NewTransactionID);
 					ILibGetEntryEx(turn->transactionData, TransactionID, 12, &tmp, (int*)(&transport));
 					ILibDeleteEntry(turn->transactionData, TransactionID, 12); // We're going to delete our TransactionID, without adding the new one, so if we fail again, we'll abort
-					((int*)Transport)[0] = 0;
-					Transport[0] = (char)transport;
 
-					packetPtr = ILibTURN_GenerateStunFormattedPacketHeader(packet, TURN_ALLOCATE, NewTransactionID);
-					packetPtr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, packetPtr, STUN_ATTRIB_REQUESTED_TRANSPORT, Transport, 4);
-					packetPtr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, packetPtr, STUN_ATTRIB_NONCE, nonce, nonceLen);
-					packetPtr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, packetPtr, STUN_ATTRIB_REALM, realm, realmLen);
-					packetPtr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, packetPtr, STUN_ATTRIB_USERNAME, turn->username, turn->usernameLen);
-
-					packetPtr += ILibStun_AddMessageIntegrityAttr(packet, packetPtr, outputKey, 16);
-					packetPtr += ILibStun_AddFingerprint(packet, packetPtr);
-
-					ILibAsyncSocket_Send(turn->tcpClient, packet, packetPtr, ILibAsyncSocket_MemoryOwnership_USER);
+					packet = ILibTURN_BuildAllocateRetry(turn, NewTransactionID, (char)transport, nonce, nonceLen, realm, realmLen, &packetLen);
+					if (packet != NULL)
+					{
+						ILibAsyncSocket_Send(turn->tcpClient, packet, packetLen, ILibAsyncSocket_MemoryOwnership_USER);
+						free(packet);
+					}
+					else
+					{
+						// The credentials or nonce cannot be encoded into a STUN message, so this allocation cannot proceed
+						if (turn->OnAllocateCallback != NULL) { turn->OnAllocateCallback(turn, 0, NULL); }
+					}
 				}
 				else
 				{
@@ -7097,50 +7478,69 @@ void ILibTURN_ProcessStunFormattedPacket(struct ILibTURN_TurnClientObject *turn,
 	}
 }
 
-int ILibTURN_GetStunPacketLength(char* buffer, int offset, int length)
+// Determines the length of the STUN formatted packet that starts at buffer+offset, of which 'remaining' bytes are available.
+// Returns the total packet length (always between 20 and 'remaining'), 0 when more data is needed, or -1 when the data is not a STUN formatted packet.
+int ILibTURN_GetStunPacketLength(char* buffer, int offset, int remaining)
 {
-	unsigned short messageLength = 20 + ntohs(ILibUnaligned_Read16(buffer + offset + 2));
-	int magic = ntohl(ILibUnaligned_Read32(buffer + offset + 4));
-	if (messageLength > length || magic != 0x2112A442) // Check the length and magic string
-	{
-		return 0;
-	}
-	return ((int)messageLength);
+	int total;
+	if (remaining < 20) { return(0); }
+	if (ntohl(ILibUnaligned_Read32(buffer + offset + 4)) != 0x2112A442) { return(-1); } // Check the magic string
+	total = 20 + (int)ntohs(ILibUnaligned_Read16(buffer + offset + 2));
+	return(total > remaining ? 0 : total);
 }
+
+// Drops everything that is buffered on the TURN stream, because it can no longer be framed, and disconnects
+static void ILibTURN_DropStream(struct ILibTURN_TurnClientObject *turn, int *p_beginPointer, int endPointer)
+{
+	*p_beginPointer = endPointer;
+	if (turn->tcpClient != NULL) { ILibAsyncSocket_Disconnect(turn->tcpClient); }
+}
+
+#ifdef ILIB_NATIVE_TESTS
+int ILibNativeTest_TurnStunDispatchCount = 0;
+#endif
 
 void ILibTURN_TCP_OnData(ILibAsyncSocket_SocketModule socketModule, char* buffer, int *p_beginPointer, int endPointer, ILibAsyncSocket_OnInterrupt* OnInterrupt, void **user, int *PAUSE)
 {
 	struct ILibTURN_TurnClientObject *turn = (struct ILibTURN_TurnClientObject*)*user;
+	int remaining;
 
 	UNREFERENCED_PARAMETER(socketModule);
 	UNREFERENCED_PARAMETER(OnInterrupt);
 	UNREFERENCED_PARAMETER(PAUSE);
 
-	if (endPointer >= 4)
+	if (*p_beginPointer < 0 || *p_beginPointer > endPointer) { ILibTURN_DropStream(turn, p_beginPointer, endPointer); return; }
+	remaining = endPointer - *p_beginPointer;
+
+	if (remaining >= 4)
 	{
 		if (ntohs(ILibUnaligned_Read16(buffer + *p_beginPointer)) >> 14 == 1)
 		{
 			// This is Channel Data
 			unsigned short ChannelNumber = (unsigned short)((int)ntohs(ILibUnaligned_Read16(buffer + *p_beginPointer)) ^ (int)0x4000);
 			unsigned short ChannelDataLength = ntohs(ILibUnaligned_Read16(buffer + *p_beginPointer + 2));
-			if (endPointer >= (4 + FOURBYTEBOUNDARY(ChannelDataLength)))
+			int frameLength = 4 + FOURBYTEBOUNDARY((int)ChannelDataLength);
+			if (frameLength <= remaining)
 			{
 				ILibTURN_ProcessChannelData(turn, ChannelNumber, buffer, *p_beginPointer + 4, ChannelDataLength);
-				*p_beginPointer += (4 + FOURBYTEBOUNDARY(ChannelDataLength));
-				return;
+				*p_beginPointer += frameLength;
 			}
 		}
 		else
 		{
-			if (endPointer >= 8)
+			// STUN Formatted Packet
+			int stunLength = ILibTURN_GetStunPacketLength(buffer, *p_beginPointer, remaining);
+			if (stunLength < 0)
 			{
-				// STUN Formatted Packet
-				int stunLength = ILibTURN_GetStunPacketLength(buffer, *p_beginPointer, endPointer);
-				if (endPointer >= stunLength)
-				{
-					ILibTURN_ProcessStunFormattedPacket(turn, buffer, *p_beginPointer, stunLength);
-					*p_beginPointer += stunLength;
-				}
+				ILibTURN_DropStream(turn, p_beginPointer, endPointer);
+			}
+			else if (stunLength > 0)
+			{
+#ifdef ILIB_NATIVE_TESTS
+				++ILibNativeTest_TurnStunDispatchCount;
+#endif
+				ILibTURN_ProcessStunFormattedPacket(turn, buffer, *p_beginPointer, stunLength);
+				*p_beginPointer += stunLength;
 			}
 		}
 	}
@@ -7352,22 +7752,17 @@ void ILibTURN_Allocate(ILibTURN_ClientModule turnModule, ILibTURN_TransportTypes
 void ILibTURN_RefreshAllocation(ILibTURN_ClientModule turnModule, ILibTURN_OnRefreshHandler handler, void *user)
 {
 	struct ILibTURN_TurnClientObject *turn = (struct ILibTURN_TurnClientObject*)turnModule;
-	char rbuffer[256];
 	char TransactionID[12];
-	int rptr;
-	char integrityKey[16];
+	char *packet;
+	int packetLen;
 
 	util_random(12, TransactionID);																							// Random used for transaction id	
-	ILibTURN_GenerateIntegrityKey(turn->username, turn->currentRealm, turn->password, integrityKey);
-
-	rptr = ILibTURN_GenerateStunFormattedPacketHeader(rbuffer, TURN_REFRESH, TransactionID);
-
-	rptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(rbuffer, rptr, STUN_ATTRIB_USERNAME, turn->username, turn->usernameLen);
-	rptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(rbuffer, rptr, STUN_ATTRIB_REALM, turn->currentRealm, turn->currentRealmLen);
-	rptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(rbuffer, rptr, STUN_ATTRIB_NONCE, turn->currentNonce, turn->currentNonceLen);
-
-	rptr += ILibStun_AddMessageIntegrityAttr(rbuffer, rptr, integrityKey, 16);
-	rptr += ILibStun_AddFingerprint(rbuffer, rptr);
+	if ((packet = ILibTURN_BuildRefresh(turn, TransactionID, &packetLen)) == NULL)
+	{
+		// Handled like a refresh error response: nothing is registered, and the handler is not called
+		ILibRemoteLogging_printf(ILibChainGetLogger(turn->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_STUN_ICE, ILibRemoteLogging_Flags_VerbosityLevel_1, "TURN: Allocation Refresh cannot be encoded");
+		return;
+	}
 
 	if (user != NULL)
 	{
@@ -7381,7 +7776,8 @@ void ILibTURN_RefreshAllocation(ILibTURN_ClientModule turnModule, ILibTURN_OnRef
 		ILibAddEntryEx(turn->transactionData, TransactionID, 12, (void*)handler, 0);
 	}
 
-	ILibAsyncSocket_Send(turn->tcpClient, rbuffer, rptr, ILibAsyncSocket_MemoryOwnership_USER);
+	ILibAsyncSocket_Send(turn->tcpClient, packet, packetLen, ILibAsyncSocket_MemoryOwnership_USER);
+	free(packet);
 }
 
 //! Create/Renew a Transport Permission
@@ -7395,30 +7791,17 @@ void ILibTURN_RefreshAllocation(ILibTURN_ClientModule turnModule, ILibTURN_OnRef
 void ILibTURN_CreatePermission(ILibTURN_ClientModule turnModule, struct sockaddr_in6* permissions, int permissionsLength, ILibTURN_OnCreatePermissionHandler result, void *user)
 {
 	struct ILibTURN_TurnClientObject *turn = (struct ILibTURN_TurnClientObject*)turnModule;
-	char peer[20];
-	char rbuffer[256];
 	char TransactionID[12];
-	int rptr, peerLen;
-	int i;
-	char integrityKey[16];
+	char *packet;
+	int packetLen;
 
 	util_random(12, TransactionID);																	// Random used for transaction id	
-	ILibTURN_GenerateIntegrityKey(turn->username, turn->currentRealm, turn->password, integrityKey);
-
-	rptr = ILibTURN_GenerateStunFormattedPacketHeader(rbuffer, TURN_CREATE_PERMISSION, TransactionID);
-	for (i = 0; i < permissionsLength; ++i)
+	if ((packet = ILibTURN_BuildCreatePermission(turn, permissions, permissionsLength, TransactionID, &packetLen)) == NULL)
 	{
-		ILibRemoteLogging_printf(ILibChainGetLogger(turn->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_STUN_ICE, ILibRemoteLogging_Flags_VerbosityLevel_1, "TURN: Creating Permission for %s", ILibRemoteLogging_ConvertAddress((struct sockaddr*)&(permissions[i])));
-		peerLen = ILibTURN_CreateXORMappedAddress(&(permissions[i]), peer, TransactionID);
-		rptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(rbuffer, rptr, STUN_ATTRIB_XOR_PEER_ADDRESS, peer, peerLen);
+		// Report failure the way a CREATE-PERMISSION error response does. Nothing is registered or sent.
+		if (result != NULL) { result(turn, 0, user); }
+		return;
 	}
-
-	rptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(rbuffer, rptr, STUN_ATTRIB_USERNAME, turn->username, turn->usernameLen);
-	rptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(rbuffer, rptr, STUN_ATTRIB_REALM, turn->currentRealm, turn->currentRealmLen);
-	rptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(rbuffer, rptr, STUN_ATTRIB_NONCE, turn->currentNonce, turn->currentNonceLen);
-
-	rptr += ILibStun_AddMessageIntegrityAttr(rbuffer, rptr, integrityKey, 16);
-	rptr += ILibStun_AddFingerprint(rbuffer, rptr);
 
 	if (result != NULL)
 	{
@@ -7435,7 +7818,8 @@ void ILibTURN_CreatePermission(ILibTURN_ClientModule turnModule, struct sockaddr
 		}
 	}
 
-	ILibAsyncSocket_Send(turn->tcpClient, rbuffer, rptr, ILibAsyncSocket_MemoryOwnership_USER);
+	ILibAsyncSocket_Send(turn->tcpClient, packet, packetLen, ILibAsyncSocket_MemoryOwnership_USER);
+	free(packet);
 }
 //! Send Data as a TURN/INDICATION
 /*!
@@ -7449,20 +7833,15 @@ void ILibTURN_CreatePermission(ILibTURN_ClientModule turnModule, struct sockaddr
 enum ILibAsyncSocket_SendStatus ILibTURN_SendIndication(ILibTURN_ClientModule turnModule, struct sockaddr_in6* remotePeer, char* buffer, int offset, int length)
 {
 	struct ILibTURN_TurnClientObject *turn = (struct ILibTURN_TurnClientObject*)turnModule;
-	char Address[20];
 	char TransactionID[12];
-	char *packet = (char*)malloc(50 + length);
-	int ptr, AddressLen;
-	if (packet == NULL){ ILIBCRITICALEXIT(254); }
+	char *packet;
+	int packetLen;
+
 	util_random(12, TransactionID);
-	ptr = ILibTURN_GenerateStunFormattedPacketHeader(packet, TURN_SEND, TransactionID);
-	AddressLen = ILibTURN_CreateXORMappedAddress(remotePeer, Address, TransactionID);
+	packet = ILibTURN_BuildSendIndication(remotePeer, length > 0 ? buffer + offset : NULL, length, TransactionID, &packetLen);
+	if (packet == NULL) { return(ILibAsyncSocket_BUFFER_TOO_LARGE); }
 
-	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_XOR_PEER_ADDRESS, Address, AddressLen);
-	ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(packet, ptr, STUN_ATTRIB_DATA, buffer + offset, length);
-	ptr += ILibStun_AddFingerprint(packet, ptr);
-
-	return ILibAsyncSocket_Send(turn->tcpClient, packet, ptr, ILibAsyncSocket_MemoryOwnership_CHAIN);
+	return ILibAsyncSocket_Send(turn->tcpClient, packet, packetLen, ILibAsyncSocket_MemoryOwnership_CHAIN);
 }
 //! Create/Renew a TURN Channel Binding
 /*!
@@ -7475,29 +7854,18 @@ enum ILibAsyncSocket_SendStatus ILibTURN_SendIndication(ILibTURN_ClientModule tu
 void ILibTURN_CreateChannelBinding(ILibTURN_ClientModule turnModule, unsigned short channelNumber, struct sockaddr_in6* remotePeer, ILibTURN_OnCreateChannelBindingHandler result, void* user)
 {
 	char TransactionID[12];
-	char Peer[20];
-	char IntegrityKey[16];
-	char Packet[256];
-	char Channel[4];
-	int Ptr, PeerLen;
+	char *packet;
+	int packetLen;
 
 	struct ILibTURN_TurnClientObject *turn = (struct ILibTURN_TurnClientObject*)turnModule;
 
 	util_random(12, TransactionID);
-	PeerLen = ILibTURN_CreateXORMappedAddress(remotePeer, Peer, TransactionID);
-	ILibTURN_GenerateIntegrityKey(turn->username, turn->currentRealm, turn->password, IntegrityKey);
-	((unsigned short*)Channel)[0] = htons(channelNumber ^ 0x4000);
-	((unsigned short*)Channel)[1] = 0;
-
-	Ptr = ILibTURN_GenerateStunFormattedPacketHeader(Packet, TURN_CHANNEL_BIND, TransactionID);
-	Ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(Packet, Ptr, STUN_ATTRIB_XOR_PEER_ADDRESS, Peer, PeerLen);
-	Ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(Packet, Ptr, TURN_CHANNEL_NUMBER, Channel, 4);
-	Ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(Packet, Ptr, STUN_ATTRIB_USERNAME, turn->username, turn->usernameLen);
-	Ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(Packet, Ptr, STUN_ATTRIB_REALM, turn->currentRealm, turn->currentRealmLen);
-	Ptr += ILibTURN_AddAttributeToStunFormattedPacketHeader(Packet, Ptr, STUN_ATTRIB_NONCE, turn->currentNonce, turn->currentNonceLen);
-
-	Ptr += ILibStun_AddMessageIntegrityAttr(Packet, Ptr, IntegrityKey, 16);
-	Ptr += ILibStun_AddFingerprint(Packet, Ptr);
+	if ((packet = ILibTURN_BuildChannelBinding(turn, channelNumber, remotePeer, TransactionID, &packetLen)) == NULL)
+	{
+		// Report failure the way a CHANNEL-BIND error response does. Nothing is registered or sent.
+		if (result != NULL) { result(turn, channelNumber, 0, user); }
+		return;
+	}
 
 	if (result != NULL)
 	{
@@ -7508,7 +7876,8 @@ void ILibTURN_CreateChannelBinding(ILibTURN_ClientModule turnModule, unsigned sh
 		ILibAddEntryEx(turn->transactionData, TransactionID, 12, u, (int)channelNumber);
 	}
 
-	ILibAsyncSocket_Send(turn->tcpClient, Packet, Ptr, ILibAsyncSocket_MemoryOwnership_USER);
+	ILibAsyncSocket_Send(turn->tcpClient, packet, packetLen, ILibAsyncSocket_MemoryOwnership_USER);
+	free(packet);
 }
 //! Get the number of bytes that are buffered to be sent
 /*!
@@ -7832,3 +8201,302 @@ uint32_t crc32(uint32_t crc, const unsigned char* buf, uint32_t len)
 }
 
 
+
+#ifdef ILIB_NATIVE_TESTS
+//
+// Native test seams. These exist only in the native test binary (-DILIB_NATIVE_TESTS) and are not part of the product API.
+// They wrap the real parsers and builders with fixtures that need no live DTLS session, TURN server, or socket.
+//
+static char ILibNativeTest_SentBuffer[8192];
+static int ILibNativeTest_SentLength = 0;
+
+static ILibTransport_DoneState ILibNativeTest_CaptureSctp(char* buffer, int bufferLength)
+{
+	ILibNativeTest_SentLength = bufferLength;
+	if (bufferLength >= 0 && bufferLength <= (int)sizeof(ILibNativeTest_SentBuffer)) { memcpy(ILibNativeTest_SentBuffer, buffer, (size_t)bufferLength); }
+	return(ILibTransport_DoneState_COMPLETE);
+}
+
+// Runs the validator that the real SCTP parser uses before it touches any state
+int ILibNativeTest_SctpValidate(const char *buffer, int bufferLength)
+{
+	return(ILibSctp_ValidatePacketExtents(buffer, bufferLength));
+}
+
+// Creates a module with one SCTP session (slot 0, state 1) whose outbound packets are captured
+void* ILibNativeTest_SctpFixtureCreate(void)
+{
+	struct ILibStun_Module *obj = (struct ILibStun_Module*)calloc(1, sizeof(struct ILibStun_Module));
+	struct ILibStun_dTlsSession *o = (struct ILibStun_dTlsSession*)calloc(1, sizeof(struct ILibStun_dTlsSession));
+	if (obj == NULL || o == NULL) { ILIBCRITICALEXIT(254); }
+
+	ILibSpinLock_Init(&(o->Lock));
+	o->parent = obj;
+	o->sessionId = 0;
+	o->state = 1;
+	o->senderCredits = 4 * ILibRUDP_StartMTU;
+	o->congestionWindowSize = 4 * ILibRUDP_StartMTU;
+	if ((o->rpacket = (char*)malloc(4096)) == NULL) { ILIBCRITICALEXIT(254); }
+	o->rpacketsize = 4096;
+	ILibWebRTC_CreateSparseArrayTables(o);
+	o->receiveHoldBuffer = ILibLinkedList_CreateEx(sizeof(int));
+	obj->dTlsSessions[0] = o;
+
+	ILibNativeTest_SentLength = 0;
+	ILibNativeTest_SctpCapture = &ILibNativeTest_CaptureSctp;
+	return(obj);
+}
+
+void ILibNativeTest_SctpFixtureDestroy(void *fixture)
+{
+	struct ILibStun_Module *obj = (struct ILibStun_Module*)fixture;
+	struct ILibStun_dTlsSession *o = obj->dTlsSessions[0];
+	char *packet;
+	void *node;
+
+	while (o->pendingQueueHead != NULL) { packet = ((char**)(o->pendingQueueHead))[0]; free(o->pendingQueueHead); o->pendingQueueHead = packet; }
+	while (o->holdingQueueHead != NULL) { packet = ((char**)(o->holdingQueueHead))[0]; free(o->holdingQueueHead); o->holdingQueueHead = packet; }
+	node = ILibLinkedList_GetNode_Head(o->receiveHoldBuffer);
+	while (node != NULL)
+	{
+		if (ILibLinkedList_GetDataFromNode(node) != NULL) { free(ILibLinkedList_GetDataFromNode(node)); }
+		node = ILibLinkedList_GetNextNode(node);
+	}
+	ILibLinkedList_Destroy(o->receiveHoldBuffer);
+	ILibWebRTC_DestroySparseArrayTables(o);
+	free(o->rpacket);
+	free(o);
+	free(obj);
+	ILibNativeTest_SctpCapture = NULL;
+}
+
+// Fixes the CRC32c of the packet, then runs the real SCTP packet parser on session 0.
+// The checksum field of 'buffer' is zeroed by the parser, as in production.
+void ILibNativeTest_SctpProcess(void *fixture, char *buffer, int bufferLength)
+{
+	if (bufferLength >= 12)
+	{
+		ILibUnaligned_Write32(buffer + 8, 0);
+		ILibUnaligned_Write32(buffer + 8, crc32c(0, (unsigned char*)buffer, (uint32_t)bufferLength));
+	}
+	ILibNativeTest_SentLength = 0;
+	ILibStun_ProcessSctpPacket((struct ILibStun_Module*)fixture, 0, buffer, bufferLength);
+}
+
+int ILibNativeTest_SctpSentLength(void) { return(ILibNativeTest_SentLength); }
+const char* ILibNativeTest_SctpSentBytes(void) { return(ILibNativeTest_SentBuffer); }
+
+long long ILibNativeTest_SctpGet(void *fixture, const char *field)
+{
+	struct ILibStun_dTlsSession *o = ((struct ILibStun_Module*)fixture)->dTlsSessions[0];
+	if (strcmp(field, "tag") == 0) { return((long long)o->tag); }
+	if (strcmp(field, "intsn") == 0) { return((long long)o->intsn); }
+	if (strcmp(field, "state") == 0) { return((long long)o->state); }
+	if (strcmp(field, "maxOutStreams") == 0) { return((long long)o->maxOutStreams); }
+	if (strcmp(field, "rpacketptr") == 0) { return((long long)o->rpacketptr); }
+	if (strcmp(field, "receiverCredits") == 0) { return((long long)o->receiverCredits); }
+	return(-1);
+}
+
+static char *ILibNativeTest_OpenLabel = NULL;
+static int ILibNativeTest_OpenLabelLength = -1;
+static int ILibNativeTest_OpenCount = 0;
+static int ILibNativeTest_OnDataChannel(void *StunModule, void* WebRTCModule, unsigned short StreamId, char* ChannelName, int ChannelNameLength)
+{
+	UNREFERENCED_PARAMETER(StunModule);
+	UNREFERENCED_PARAMETER(WebRTCModule);
+	UNREFERENCED_PARAMETER(StreamId);
+	ILibNativeTest_OpenLabel = ChannelName;
+	ILibNativeTest_OpenLabelLength = ChannelNameLength;
+	++ILibNativeTest_OpenCount;
+	return(0);
+}
+
+// Delivers a stream message to the real stream handler on session 0, observing DATA_CHANNEL_OPEN callbacks
+void ILibNativeTest_SctpStreamData(void *fixture, unsigned short streamId, int pid, char *data, int datalen)
+{
+	struct ILibStun_Module *obj = (struct ILibStun_Module*)fixture;
+	obj->OnWebRTCDataChannel = &ILibNativeTest_OnDataChannel;
+	ILibNativeTest_OpenCount = 0;
+	ILibNativeTest_OpenLabel = NULL;
+	ILibNativeTest_OpenLabelLength = -1;
+	ILibStun_SctpProcessStreamData(obj, 0, streamId, 0, 0x03, pid, data, datalen);
+}
+int ILibNativeTest_OpenCallbackCount(void) { return(ILibNativeTest_OpenCount); }
+const char* ILibNativeTest_OpenCallbackLabel(void) { return(ILibNativeTest_OpenLabel); }
+int ILibNativeTest_OpenCallbackLength(void) { return(ILibNativeTest_OpenLabelLength); }
+
+// Builds a sparse array of 'entries' stream IDs (0 .. entries-1), and runs the close-all collection on it
+int ILibNativeTest_CollectChannelIds(int entries, unsigned short **ids)
+{
+	int i;
+	ILibSparseArray channels = ILibSparseArray_Create(ILibSCTP_Stream_SparseArraySize, &ILibWebRTC_DataChannelBucketizer);
+	for (i = 0; i < entries; ++i) { ILibSparseArray_Add(channels, i, (void*)(uintptr_t)1); }
+	return(ILibWebRTC_CollectChannelIdsAndDestroy(channels, ids));
+}
+
+#define ILibNativeTest_CandidateAddress 0x0100007F
+#define ILibNativeTest_CandidatePort 0x409C
+void* ILibNativeTest_StunCreate(void)
+{
+	struct ILibStun_Module *obj = (struct ILibStun_Module*)calloc(1, sizeof(struct ILibStun_Module));
+	if (obj == NULL) { ILIBCRITICALEXIT(254); }
+	return(obj);
+}
+void ILibNativeTest_StunDestroy(void *fixture)
+{
+	struct ILibStun_Module *obj = (struct ILibStun_Module*)fixture;
+	int i;
+	for (i = 0; i < ILibSTUN_MaxSlots; ++i)
+	{
+		if (obj->IceStates[i] != NULL) { free(obj->IceStates[i]->hostcandidates); free(obj->IceStates[i]->hostcandidateResponseFlag); free(obj->IceStates[i]); }
+		if (obj->dTlsSessions[i] != NULL) { free(obj->dTlsSessions[i]); }
+	}
+	free(obj);
+}
+// Creates an ICE state in 'slot' with one host candidate, and the DTLS session index it claims
+void ILibNativeTest_StunSetIce(void *fixture, int slot, int dtlsSession)
+{
+	struct ILibStun_Module *obj = (struct ILibStun_Module*)fixture;
+	struct ILibStun_IceState *ice = (struct ILibStun_IceState*)calloc(1, sizeof(struct ILibStun_IceState));
+	if (ice == NULL) { ILIBCRITICALEXIT(254); }
+	ice->parentStunModule = obj;
+	ice->dtlsSession = dtlsSession;
+	ice->peerHasActiveOffer = 0;
+	ice->hostcandidatecount = 1;
+	if ((ice->hostcandidates = (struct ILibStun_IceStateCandidate*)calloc(1, sizeof(struct ILibStun_IceStateCandidate))) == NULL) { ILIBCRITICALEXIT(254); }
+	if ((ice->hostcandidateResponseFlag = (char*)calloc(1, 1)) == NULL) { ILIBCRITICALEXIT(254); }
+	ice->hostcandidates[0].addr = ILibNativeTest_CandidateAddress;
+	ice->hostcandidates[0].port = ILibNativeTest_CandidatePort;
+	obj->IceStates[slot] = ice;
+}
+void ILibNativeTest_StunSetDtlsSession(void *fixture, int slot)
+{
+	struct ILibStun_Module *obj = (struct ILibStun_Module*)fixture;
+	if ((obj->dTlsSessions[slot] = (struct ILibStun_dTlsSession*)calloc(1, sizeof(struct ILibStun_dTlsSession))) == NULL) { ILIBCRITICALEXIT(254); }
+	obj->dTlsSessions[slot]->state = 1;
+}
+int ILibNativeTest_StunCandidateResponded(void *fixture, int slot)
+{
+	return((int)((struct ILibStun_Module*)fixture)->IceStates[slot]->hostcandidateResponseFlag[0]);
+}
+// Delivers a STUN packet that came from the fixture's host candidate to the real STUN parser
+int ILibNativeTest_StunProcess(void *fixture, char *buffer, int bufferLength)
+{
+	struct sockaddr_in6 remote;
+	struct sockaddr_in *remote4 = (struct sockaddr_in*)&remote;
+	memset(&remote, 0, sizeof(remote));
+	remote4->sin_family = AF_INET;
+	remote4->sin_addr.s_addr = ILibNativeTest_CandidateAddress;
+	remote4->sin_port = ILibNativeTest_CandidatePort;
+	return(ILibStun_ProcessStunPacket(fixture, buffer, bufferLength, &remote));
+}
+
+void* ILibNativeTest_TurnCreate(void)
+{
+	struct ILibTURN_TurnClientObject *turn = (struct ILibTURN_TurnClientObject*)calloc(1, sizeof(struct ILibTURN_TurnClientObject));
+	if (turn == NULL) { ILIBCRITICALEXIT(254); }
+	return(turn);
+}
+static char* ILibNativeTest_CopyBytes(const char *data, int length)
+{
+	char *retVal = (char*)malloc((size_t)length + 1);
+	if (retVal == NULL) { ILIBCRITICALEXIT(254); }
+	memcpy(retVal, data, (size_t)length);
+	retVal[length] = 0;
+	return(retVal);
+}
+void ILibNativeTest_TurnDestroy(void *fixture)
+{
+	struct ILibTURN_TurnClientObject *turn = (struct ILibTURN_TurnClientObject*)fixture;
+	free(turn->username);
+	free(turn->password);
+	free(turn->currentNonce);
+	free(turn->currentRealm);
+	free(turn);
+}
+// The credential strings are copied with an exact length, so tests can use values that are far longer than any fixed staging buffer
+void ILibNativeTest_TurnSetCredentials(void *fixture, const char *username, int usernameLen, const char *password, int passwordLen, const char *realm, int realmLen, const char *nonce, int nonceLen)
+{
+	struct ILibTURN_TurnClientObject *turn = (struct ILibTURN_TurnClientObject*)fixture;
+	turn->username = ILibNativeTest_CopyBytes(username, usernameLen);
+	turn->usernameLen = usernameLen;
+	turn->password = ILibNativeTest_CopyBytes(password, passwordLen);
+	turn->passwordLen = passwordLen;
+	turn->currentRealm = ILibNativeTest_CopyBytes(realm, realmLen);
+	turn->currentRealmLen = realmLen;
+	turn->currentNonce = ILibNativeTest_CopyBytes(nonce, nonceLen);
+	turn->currentNonceLen = nonceLen;
+}
+void ILibNativeTest_TurnGenerateIntegrityKey(void *fixture, char *integrityKey)
+{
+	struct ILibTURN_TurnClientObject *turn = (struct ILibTURN_TurnClientObject*)fixture;
+	ILibTURN_GenerateIntegrityKey(turn->username, turn->currentRealm, turn->password, integrityKey);
+}
+
+static char ILibNativeTest_TransactionID[12] = { 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L' };
+// Each of these returns the exact packet that the real builder would send, or NULL when it rejects its input. The caller frees the packet.
+char* ILibNativeTest_TurnBuildAllocateRetry(void *fixture, char *nonce, int nonceLen, char *realm, int realmLen, int *packetLen)
+{
+	return(ILibTURN_BuildAllocateRetry((struct ILibTURN_TurnClientObject*)fixture, ILibNativeTest_TransactionID, (char)ILibTURN_TransportTypes_UDP, nonce, nonceLen, realm, realmLen, packetLen));
+}
+char* ILibNativeTest_TurnBuildRefresh(void *fixture, int *packetLen)
+{
+	return(ILibTURN_BuildRefresh((struct ILibTURN_TurnClientObject*)fixture, ILibNativeTest_TransactionID, packetLen));
+}
+char* ILibNativeTest_TurnBuildCreatePermission(void *fixture, struct sockaddr_in6* permissions, int permissionsLength, int *packetLen)
+{
+	return(ILibTURN_BuildCreatePermission((struct ILibTURN_TurnClientObject*)fixture, permissions, permissionsLength, ILibNativeTest_TransactionID, packetLen));
+}
+char* ILibNativeTest_TurnBuildSendIndication(struct sockaddr_in6* remotePeer, char *data, int length, int *packetLen)
+{
+	return(ILibTURN_BuildSendIndication(remotePeer, data, length, ILibNativeTest_TransactionID, packetLen));
+}
+char* ILibNativeTest_TurnBuildChannelBinding(void *fixture, unsigned short channelNumber, struct sockaddr_in6* remotePeer, int *packetLen)
+{
+	return(ILibTURN_BuildChannelBinding((struct ILibTURN_TurnClientObject*)fixture, channelNumber, remotePeer, ILibNativeTest_TransactionID, packetLen));
+}
+
+static int ILibNativeTest_ChannelCount = 0;
+static int ILibNativeTest_ChannelLastNumber = -1;
+static int ILibNativeTest_ChannelLastOffset = -1;
+static int ILibNativeTest_ChannelLastLength = -1;
+static void ILibNativeTest_OnChannelData(ILibTURN_ClientModule turnModule, unsigned short channelNumber, char* buffer, int offset, int length)
+{
+	UNREFERENCED_PARAMETER(turnModule);
+	UNREFERENCED_PARAMETER(buffer);
+	++ILibNativeTest_ChannelCount;
+	ILibNativeTest_ChannelLastNumber = channelNumber;
+	ILibNativeTest_ChannelLastOffset = offset;
+	ILibNativeTest_ChannelLastLength = length;
+}
+// Runs the real TURN stream framer. ChannelData is reported through the counters below, STUN dispatch through ILibNativeTest_TurnStunDispatchCount.
+void ILibNativeTest_TurnOnData(void *fixture, char *buffer, int *beginPointer, int endPointer)
+{
+	struct ILibTURN_TurnClientObject *turn = (struct ILibTURN_TurnClientObject*)fixture;
+	void *user = turn;
+	turn->OnChannelDataCallback = &ILibNativeTest_OnChannelData;
+	ILibNativeTest_ChannelCount = 0;
+	ILibNativeTest_ChannelLastNumber = ILibNativeTest_ChannelLastOffset = ILibNativeTest_ChannelLastLength = -1;
+	ILibNativeTest_TurnStunDispatchCount = 0;
+	ILibTURN_TCP_OnData(NULL, buffer, beginPointer, endPointer, NULL, &user, NULL);
+}
+int ILibNativeTest_TurnChannelCount(void) { return(ILibNativeTest_ChannelCount); }
+int ILibNativeTest_TurnChannelNumber(void) { return(ILibNativeTest_ChannelLastNumber); }
+int ILibNativeTest_TurnChannelOffset(void) { return(ILibNativeTest_ChannelLastOffset); }
+int ILibNativeTest_TurnChannelLength(void) { return(ILibNativeTest_ChannelLastLength); }
+
+// Delivers a TURN channel number to the real WebRTC mapping (channel number == DTLS session slot) on a STUN module fixture
+void ILibNativeTest_TurnChannelToStun(void *stunFixture, void *turnFixture, unsigned short channelNumber, char *buffer, int bufferLength)
+{
+	struct ILibStun_Module *obj = (struct ILibStun_Module*)stunFixture;
+	struct ILibTURN_TurnClientObject *turn = (struct ILibTURN_TurnClientObject*)turnFixture;
+	static struct sockaddr_in6 sessionRemote;
+	int i;
+	memset(&sessionRemote, 0, sizeof(sessionRemote));
+	sessionRemote.sin6_family = AF_INET;
+	for (i = 0; i < ILibSTUN_MaxSlots; ++i) { if (obj->dTlsSessions[i] != NULL) { obj->dTlsSessions[i]->remoteInterface = &sessionRemote; } }
+	turn->TAG = obj;
+	ILibWebRTC_OnTurnChannelData(turn, channelNumber, buffer, 0, bufferLength);
+}
+#endif
