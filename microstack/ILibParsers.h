@@ -210,6 +210,7 @@ uint16_t ILib_atoi2_uint16(const char *instr, size_t instrLen);
 #define ILib_atoi_uint16(pval, instr, instrLen) ILib_atoi_uint16_ex(pval, instr, instrLen, UINT16_MAX)
 #define ILib_atoi_int16(pval, instr, instrLen) ILib_atoi_uint16_ex(pval, instr, instrLen, INT16_MAX)
 
+char* ILibUTF8_Repair(const char *text, size_t textLen, size_t *repairedLen);
 #ifdef WIN32
 char *ILibWideToUTF8Ex(WCHAR* wstr, int wstrCharacterLen, char *buffer, int bufferLen);
 #define ILibWideToUTF8(wstr, wstrCharacterLen) ILibWideToUTF8Ex(wstr, wstrCharacterLen, NULL, 0)

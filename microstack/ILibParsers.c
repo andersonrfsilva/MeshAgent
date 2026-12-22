@@ -202,6 +202,82 @@ int ILibWhichPowerOfTwo(int number)
 	return retVal;
 }
 
+static size_t ILibUTF8_SequenceLength(const unsigned char *p, size_t left)
+{
+	size_t n, i;
+	if (p[0] < 0x80) { return(1); }
+	if (p[0] >= 0xC2 && p[0] <= 0xDF) { n = 2; }
+	else if (p[0] >= 0xE0 && p[0] <= 0xEF) { n = 3; }
+	else if (p[0] >= 0xF0 && p[0] <= 0xF4) { n = 4; }
+	else { return(0); }
+	if (left < n) { return(0); }
+	for (i = 1; i < n; ++i) { if ((p[i] & 0xC0) != 0x80) { return(0); } }
+	if (p[0] == 0xE0 && p[1] < 0xA0) { return(0); }		// Overlong
+	if (p[0] == 0xED && p[1] > 0x9F) { return(0); }		// Surrogate
+	if (p[0] == 0xF0 && p[1] < 0x90) { return(0); }		// Overlong
+	if (p[0] == 0xF4 && p[1] > 0x8F) { return(0); }		// Past U+10FFFF
+	return(n);
+}
+/*! \fn ILibUTF8_Repair(const char *text, size_t textLen, size_t *repairedLen)
+	\brief Makes strictly valid UTF-8 out of text that may hold console output or CESU-8 surrogate pairs
+	\par
+	On Windows each stray byte is read in the OEM code page, which is what console programs write to a pipe.
+	\returns NULL if the text is already valid, otherwise a buffer that the caller must free()
+*/
+char* ILibUTF8_Repair(const char *text, size_t textLen, size_t *repairedLen)
+{
+	const unsigned char *p = (const unsigned char*)text;
+	size_t i = 0, o, n;
+	unsigned int cp;
+	unsigned char *out;
+
+	while (i < textLen && (n = ILibUTF8_SequenceLength(p + i, textLen - i)) != 0) { i += n; }
+	if (i >= textLen) { return(NULL); }
+
+	// A stray byte becomes at most 3 bytes
+	if (textLen - i > (SIZE_MAX - i) / 3 || (out = (unsigned char*)malloc(i + (textLen - i) * 3)) == NULL) { ILIBCRITICALEXIT(254); }
+	memcpy(out, p, i);
+	o = i;
+	while (i < textLen)
+	{
+		if ((n = ILibUTF8_SequenceLength(p + i, textLen - i)) != 0)
+		{
+			memcpy(out + o, p + i, n);
+			i += n; o += n;
+			continue;
+		}
+		if (textLen - i >= 6 && p[i] == 0xED && (p[i + 1] & 0xF0) == 0xA0 && (p[i + 2] & 0xC0) == 0x80 &&
+			p[i + 3] == 0xED && (p[i + 4] & 0xF0) == 0xB0 && (p[i + 5] & 0xC0) == 0x80)
+		{
+			// Duktape holds characters past U+FFFF as a surrogate pair
+			cp = 0x10000 + (((p[i + 1] & 0x0Fu) << 16) | ((p[i + 2] & 0x3Fu) << 10) | ((p[i + 4] & 0x0Fu) << 6) | (p[i + 5] & 0x3Fu));
+			out[o++] = (unsigned char)(0xF0 | (cp >> 18));
+			out[o++] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
+			out[o++] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+			out[o++] = (unsigned char)(0x80 | (cp & 0x3F));
+			i += 6;
+			continue;
+		}
+		cp = 0xFFFD;
+#ifdef WIN32
+		{
+			WCHAR w = 0;
+			if (MultiByteToWideChar(CP_OEMCP, MB_ERR_INVALID_CHARS, (LPCCH)(p + i), 1, &w, 1) == 1 && w >= 0x80 && (w < 0xD800 || w > 0xDFFF)) { cp = w; }
+		}
+#endif
+		if (cp < 0x800) { out[o++] = (unsigned char)(0xC0 | (cp >> 6)); }
+		else
+		{
+			out[o++] = (unsigned char)(0xE0 | (cp >> 12));
+			out[o++] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+		}
+		out[o++] = (unsigned char)(0x80 | (cp & 0x3F));
+		++i;
+	}
+	*repairedLen = o;
+	return((char*)out);
+}
+
 #ifdef WIN32
 #define ILibChain_HandleInfoIndex(i) (FD_SETSIZE+i)
 WCHAR ILibWideScratchPad[4096];

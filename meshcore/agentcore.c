@@ -762,6 +762,15 @@ duk_ret_t ILibDuktape_MeshAgent_GenerateCertificate(duk_context *ctx)
 }
 
 
+// The server closes the connection when a text frame is not valid UTF-8
+static void ILibDuktape_MeshAgent_SendText(duk_context *ctx, MeshAgentHostContainer *agent, char *text, duk_size_t textLen)
+{
+	size_t repairedLen = textLen;
+	char *repaired = ILibUTF8_Repair(text, textLen, &repairedLen);
+	int status = (int)ILibWebClient_WebSocket_Send(agent->controlChannel, ILibWebClient_WebSocket_DataType_TEXT, repaired != NULL ? repaired : text, (int)repairedLen, ILibAsyncSocket_MemoryOwnership_USER, ILibWebClient_WebSocket_FragmentFlag_Complete);
+	free(repaired);
+	duk_push_int(ctx, status);
+}
 // Javascript SendCommand(obj), send some data to the MeshCentral server
 // This method can handle buffers, string or objects as input.
 duk_ret_t ILibDuktape_MeshAgent_SendCommand(duk_context *ctx)
@@ -789,14 +798,15 @@ duk_ret_t ILibDuktape_MeshAgent_SendCommand(duk_context *ctx)
 	{
 		// We are trying to send a buffer
 		buffer = Duktape_GetBuffer(ctx, 0, &bufferLen);
-		if (bufferLen > 0) { duk_push_int(ctx, (int)ILibWebClient_WebSocket_Send(agent->controlChannel, buffer[0] == '{' ? ILibWebClient_WebSocket_DataType_TEXT : ILibWebClient_WebSocket_DataType_BINARY, buffer, (int)bufferLen, ILibAsyncSocket_MemoryOwnership_USER, ILibWebClient_WebSocket_FragmentFlag_Complete)); }
+		if (bufferLen > 0 && buffer[0] == '{') { ILibDuktape_MeshAgent_SendText(ctx, agent, buffer, bufferLen); }
+		else if (bufferLen > 0) { duk_push_int(ctx, (int)ILibWebClient_WebSocket_Send(agent->controlChannel, ILibWebClient_WebSocket_DataType_BINARY, buffer, (int)bufferLen, ILibAsyncSocket_MemoryOwnership_USER, ILibWebClient_WebSocket_FragmentFlag_Complete)); }
 		else { duk_push_int(ctx, (int)ILibTransport_DoneState_ERROR); }
 	}
 	else if (duk_is_string(ctx, 0))
 	{
 		// We are trying to send a string
 		buffer = (char*)duk_get_lstring(ctx, 0, &bufferLen);
-		duk_push_int(ctx, (int)ILibWebClient_WebSocket_Send(agent->controlChannel, ILibWebClient_WebSocket_DataType_TEXT, buffer, (int)bufferLen, ILibAsyncSocket_MemoryOwnership_USER, ILibWebClient_WebSocket_FragmentFlag_Complete));
+		ILibDuktape_MeshAgent_SendText(ctx, agent, buffer, bufferLen);
 	}
 	else
 	{
@@ -819,11 +829,33 @@ duk_ret_t ILibDuktape_MeshAgent_SendCommand(duk_context *ctx)
 			}
 		}
 
+		// Command output holds raw console bytes. Repair it first: the JSON encoder swallows the letters after a stray byte.
+		duk_require_object(ctx, 0);
+		duk_enum(ctx, 0, DUK_ENUM_OWN_PROPERTIES_ONLY);			// [enum]
+		while (duk_next(ctx, -1, 1))							// [enum][key][value]
+		{
+			if (duk_is_string(ctx, -1))
+			{
+				char *repaired;
+				size_t repairedLen = 0;
+				buffer = (char*)duk_get_lstring(ctx, -1, &bufferLen);
+				if ((repaired = ILibUTF8_Repair(buffer, bufferLen, &repairedLen)) != NULL)
+				{
+					duk_pop(ctx);								// [enum][key]
+					duk_push_lstring(ctx, repaired, repairedLen);	// [enum][key][value]
+					free(repaired);
+					duk_put_prop(ctx, 0);						// [enum]
+					continue;
+				}
+			}
+			duk_pop_2(ctx);										// [enum]
+		}
+		duk_pop(ctx);											// ...
 
 		duk_dup(ctx, 0);							// [object]
 		duk_json_encode(ctx, -1);					// [json]
 		buffer = (char*)duk_get_lstring(ctx, -1, &bufferLen);
-		duk_push_int(ctx, (int)ILibWebClient_WebSocket_Send(agent->controlChannel, ILibWebClient_WebSocket_DataType_TEXT, buffer, (int)bufferLen, ILibAsyncSocket_MemoryOwnership_USER, ILibWebClient_WebSocket_FragmentFlag_Complete));
+		ILibDuktape_MeshAgent_SendText(ctx, agent, buffer, bufferLen);
 	}
 	return 1;
 }
