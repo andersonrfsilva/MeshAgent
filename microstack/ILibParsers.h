@@ -1157,6 +1157,9 @@ int ILibIsRunningOnChainThread(void* chain);
 	#define ILibChain_RemoveWaitHandle(chain, h) ILibChain_RemoveWaitHandleEx(chain, h, 0)
 	void ILibChain_RemoveWaitHandleEx(void *chain, HANDLE h, int clean);
 	void ILibChain_CancelOverlapped(HANDLE h, OVERLAPPED *p);
+	// Win32 leaves Internal = STATUS_PENDING when the call fails at once, so a later cancel would wait forever.
+	// Record the failure as an NTSTATUS (FACILITY_NTWIN32), so GetOverlappedResult reports this error and never the previous byte count.
+	#define ILibOverlapped_NotStarted(p, error) ((p)->InternalHigh = 0, (p)->Internal = (ULONG_PTR)(DWORD)(0xC0070000 | ((error) & 0xFFFF)))
 
 	void ILibChain_ReadEx2(void *chain, HANDLE h, OVERLAPPED *p, char *buffer, DWORD bufferLen, ILibChain_ReadEx_Handler handler, void *user, char *metadata);
 	#define ILibChain_ReadEx(chain, h, overlapped, buffer, bufferLen, handler, user) ILibChain_ReadEx2(chain, h, overlapped, buffer, bufferLen, handler, user, __FILE__ ":" ILibChain_StringifyLine(__LINE__))

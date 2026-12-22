@@ -1321,6 +1321,7 @@ void ILibProcessPipe_Process_ReadHandler(void* user)
 			if (ReadFile(pipeObject->mPipe_ReadEnd, pipeObject->buffer + pipeObject->readOffset + pipeObject->totalRead, (DWORD)(pipeObject->bufferSize - pipeObject->totalRead), &bytesRead, pipeObject->mOverlapped) != TRUE)
 			{
 				if (GetLastError() == ERROR_IO_PENDING) { return(TRUE); }
+				ILibOverlapped_NotStarted(pipeObject->mOverlapped, GetLastError());
 				break;
 			}
 		}
@@ -1398,7 +1399,9 @@ static ILibTransport_DoneState ILibProcessPipe_DrainWrites(ILibProcessPipe_PipeO
 		ResetEvent(pipeObject->queueOverlapped->hEvent);
 		if (!WriteFile(pipeObject->mPipe_WriteEnd, data->buffer + data->offset, length, &written, pipeObject->queueOverlapped))
 		{
-			return(GetLastError() == ERROR_IO_PENDING ? ILibTransport_DoneState_INCOMPLETE : ILibTransport_DoneState_ERROR);
+			if (GetLastError() == ERROR_IO_PENDING) { return(ILibTransport_DoneState_INCOMPLETE); }
+			ILibOverlapped_NotStarted(pipeObject->queueOverlapped, GetLastError());
+			return(ILibTransport_DoneState_ERROR);
 		}
 		if (written == 0 || written > length) { return(ILibTransport_DoneState_ERROR); }
 		data->offset += (int)written;
@@ -2050,6 +2053,7 @@ int ILibProcessPipe_Pipe_ReadEx(ILibProcessPipe_Pipe targetPipe, char *buffer, i
 		}
 		else
 		{
+			ILibOverlapped_NotStarted(j->mOverlapped, GetLastError());
 			ret = 1;
 		}
 	}
@@ -2109,6 +2113,7 @@ ILibTransport_DoneState ILibProcessPipe_Pipe_WriteEx(ILibProcessPipe_Pipe target
 			return(ILibTransport_DoneState_INCOMPLETE);
 		}
 		// Error
+		ILibOverlapped_NotStarted(j->mwOverlapped, GetLastError());
 		if (OnWriteHandler != NULL) { OnWriteHandler(j, user, 1, 0); }
 		return(ILibTransport_DoneState_ERROR);
 	}

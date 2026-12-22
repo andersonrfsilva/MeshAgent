@@ -3888,6 +3888,7 @@ BOOL ILibChain_WriteEx_Sink(void *chain, HANDLE h, ILibWaitHandle_ErrorStatus st
 #endif
 					return(TRUE);
 				}
+				ILibOverlapped_NotStarted(data->p, error);
 				break;
 			}
 			SetEvent(data->p->hEvent);
@@ -3965,7 +3966,7 @@ ILibTransport_DoneState ILibChain_WriteEx2(void *chain, HANDLE h, OVERLAPPED *p,
 	ResetEvent(p->hEvent);
 	BOOL completed = WriteFile(h, buffer, ILibChain_WriteSize(bufferLen), &bytesWritten, p);
 	DWORD error = completed ? ERROR_SUCCESS : GetLastError();
-	if (!completed && error != ERROR_IO_PENDING) { return(ILibTransport_DoneState_ERROR); }
+	if (!completed && error != ERROR_IO_PENDING) { ILibOverlapped_NotStarted(p, error); return(ILibTransport_DoneState_ERROR); }
 	if (completed && bytesWritten == bufferLen) { return(ILibTransport_DoneState_COMPLETE); }
 	if (completed && (bytesWritten == 0 || bytesWritten > bufferLen)) { return(ILibTransport_DoneState_ERROR); }
 	ILibChain_WriteEx_data *state = (ILibChain_WriteEx_data*)ILibMemory_SmartAllocate(sizeof(ILibChain_WriteEx_data));
@@ -3991,6 +3992,7 @@ void ILibChain_ReadEx2(void *chain, HANDLE h, OVERLAPPED *p, char *buffer, DWORD
 	DWORD error = completed ? ERROR_SUCCESS : GetLastError();
 	if (!completed && error != ERROR_IO_PENDING)
 	{
+		ILibOverlapped_NotStarted(p, error);
 		if (handler != NULL) { handler(chain, h, ILibWaitHandle_ErrorStatus_IO_ERROR, buffer, 0, user); }
 		return;
 	}
@@ -4049,6 +4051,7 @@ void* ILibChain_ReadAndSaveStateEx(void *chain, HANDLE h, OVERLAPPED *p, char *b
 	ResetEvent(p->hEvent);
 	BOOL r = ReadFile(h, buffer, bufferLen, NULL, p);
 	DWORD error = r ? ERROR_SUCCESS : GetLastError();
+	if (!r && error != ERROR_IO_PENDING) { ILibOverlapped_NotStarted(p, error); }
 	if (r || error != ERROR_IO_PENDING) { SetEvent(p->hEvent); }
 
 	state->buffer = buffer;
