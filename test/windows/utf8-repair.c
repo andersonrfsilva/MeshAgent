@@ -10,6 +10,12 @@
 #include "microscript/duktape.h"
 #include "microscript/ILibDuktape_Helpers.h"
 
+// Other functions in ILibDuktape_Helpers.c need these to link; the test never reaches them.
+void ILibDuktape_EventEmitter_Create(void) { abort(); }
+void ILibDuktape_EventEmitter_GetEmitter(void) { abort(); }
+void ILibDuktape_EventEmitter_RemoveAllListeners(void) { abort(); }
+void ILibDuktape_EventEmitter_PrependOnce(void) { abort(); }
+
 static int failures;
 static void check(const char *name, const char *in, const char *expected)
 {
