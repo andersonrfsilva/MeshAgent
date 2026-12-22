@@ -100,6 +100,7 @@ void Duktape_CreateEnum(duk_context *ctx, char* enumName, char **fieldNames, int
 char* Duktape_GetStringPropertyIndexValueEx(duk_context *ctx, duk_idx_t i, duk_uarridx_t x, char* defaultValue, duk_size_t *len);
 #define Duktape_GetStringPropertyIndexValue(ctx, i, ax, defaultValue) Duktape_GetStringPropertyIndexValueEx(ctx, i, ax, defaultValue, NULL)
 char* Duktape_GetStringPropertyValueEx(duk_context *ctx, duk_idx_t i, char* propertyName, char* defaultValue, duk_size_t *len);
+void Duktape_PushRepairedCopy(duk_context *ctx, duk_idx_t i);
 #define Duktape_GetStringPropertyValue(ctx, i, propertyName, defaultValue) Duktape_GetStringPropertyValueEx(ctx, i, propertyName, defaultValue, NULL)
 int Duktape_GetIntPropertyValue(duk_context *ctx, duk_idx_t i, char* propertyName, int defaultValue);
 int64_t Duktape_GetInt64PropertyValue(duk_context *ctx, duk_idx_t i, char* propertyName, int64_t defaultValue);

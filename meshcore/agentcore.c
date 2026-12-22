@@ -829,30 +829,7 @@ duk_ret_t ILibDuktape_MeshAgent_SendCommand(duk_context *ctx)
 			}
 		}
 
-		// Command output holds raw console bytes. Repair it first: the JSON encoder swallows the letters after a stray byte.
-		duk_require_object(ctx, 0);
-		duk_enum(ctx, 0, DUK_ENUM_OWN_PROPERTIES_ONLY);			// [enum]
-		while (duk_next(ctx, -1, 1))							// [enum][key][value]
-		{
-			if (duk_is_string(ctx, -1))
-			{
-				char *repaired;
-				size_t repairedLen = 0;
-				buffer = (char*)duk_get_lstring(ctx, -1, &bufferLen);
-				if ((repaired = ILibUTF8_Repair(buffer, bufferLen, &repairedLen)) != NULL)
-				{
-					duk_pop(ctx);								// [enum][key]
-					duk_push_lstring(ctx, repaired, repairedLen);	// [enum][key][value]
-					free(repaired);
-					duk_put_prop(ctx, 0);						// [enum]
-					continue;
-				}
-			}
-			duk_pop_2(ctx);										// [enum]
-		}
-		duk_pop(ctx);											// ...
-
-		duk_dup(ctx, 0);							// [object]
+		Duktape_PushRepairedCopy(ctx, 0);			// [object]
 		duk_json_encode(ctx, -1);					// [json]
 		buffer = (char*)duk_get_lstring(ctx, -1, &bufferLen);
 		ILibDuktape_MeshAgent_SendText(ctx, agent, buffer, bufferLen);

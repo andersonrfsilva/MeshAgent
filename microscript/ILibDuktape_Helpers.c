@@ -298,6 +298,39 @@ char* Duktape_GetStringPropertyIndexValueEx(duk_context *ctx, duk_idx_t i, duk_u
 	}
 	return retVal;
 }
+// Pushes what to pass to duk_json_encode() for the object at index i: a shallow copy whose strings are valid UTF-8.
+// Command output holds raw console bytes, and the JSON encoder swallows the letters after a stray byte.
+// The caller's object is left alone, because it may be frozen or in use elsewhere.
+void Duktape_PushRepairedCopy(duk_context *ctx, duk_idx_t i)
+{
+	char *text, *repaired;
+	duk_size_t textLen;
+	size_t repairedLen;
+
+	i = duk_require_normalize_index(ctx, i);
+	if (!duk_is_object(ctx, i) || duk_is_array(ctx, i) || duk_is_function(ctx, i)) { duk_dup(ctx, i); return; }
+	duk_get_prop_string(ctx, i, "toJSON");							// [toJSON]
+	if (duk_is_function(ctx, -1)) { duk_pop(ctx); duk_dup(ctx, i); return; }	// Dates and the like encode themselves
+	duk_pop(ctx);													// ...
+
+	duk_push_object(ctx);											// [copy]
+	duk_enum(ctx, i, DUK_ENUM_OWN_PROPERTIES_ONLY);					// [copy][enum]
+	while (duk_next(ctx, -1, 1))									// [copy][enum][key][value]
+	{
+		if (duk_is_string(ctx, -1))
+		{
+			text = (char*)duk_get_lstring(ctx, -1, &textLen);
+			if ((repaired = ILibUTF8_Repair(text, textLen, &repairedLen)) != NULL)
+			{
+				duk_push_lstring(ctx, repaired, repairedLen);		// [copy][enum][key][value][repaired]
+				free(repaired);
+				duk_replace(ctx, -2);								// [copy][enum][key][value]
+			}
+		}
+		duk_def_prop(ctx, -4, DUK_DEFPROP_HAVE_VALUE | DUK_DEFPROP_SET_WRITABLE | DUK_DEFPROP_SET_ENUMERABLE | DUK_DEFPROP_SET_CONFIGURABLE);	// [copy][enum]
+	}
+	duk_pop(ctx);													// [copy]
+}
 char* Duktape_GetStringPropertyValueEx(duk_context *ctx, duk_idx_t i, char* propertyName, char* defaultValue, duk_size_t *len)
 {
 	char *retVal = defaultValue;

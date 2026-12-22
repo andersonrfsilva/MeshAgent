@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "microstack/ILibParsers.h"
+#include "microscript/duktape.h"
+#include "microscript/ILibDuktape_Helpers.h"
 
 static int failures;
 static void check(const char *name, const char *in, const char *expected)
@@ -16,6 +18,30 @@ static void check(const char *name, const char *in, const char *expected)
 	const char *out = fixed == NULL ? in : fixed;
 	if (outLen != strlen(expected) || memcmp(out, expected, outLen) != 0) { printf("FAIL: %s [%.*s]\n", name, (int)outLen, out); ++failures; }
 	free(fixed);
+}
+static duk_ret_t encode(duk_context *ctx)
+{
+	Duktape_PushRepairedCopy(ctx, 0);
+	duk_json_encode(ctx, -1);
+	return(1);
+}
+// raw() is command output as Buffer.toString() makes it: a string that holds console bytes
+static duk_ret_t raw(duk_context *ctx) { duk_push_string(ctx, "servi\x87o n\xC6o conclu\xED" "do"); return(1); }
+static void script(const char *name, const char *code)
+{
+	duk_context *ctx = duk_create_heap_default();
+	duk_push_c_function(ctx, encode, 1); duk_put_global_string(ctx, "encode");
+	duk_push_c_function(ctx, raw, 0); duk_put_global_string(ctx, "raw");
+	if (duk_peval_string(ctx, code) != 0 || !duk_is_boolean(ctx, -1) || !duk_get_boolean(ctx, -1)) { printf("FAIL: %s [%s]\n", name, duk_safe_to_string(ctx, -1)); ++failures; }
+	duk_destroy_heap(ctx);
+}
+static void scripts(void)
+{
+	script("letters survive", "/servi.o n.o conclu.do/.test(JSON.parse(encode({ result: raw() })).result)");
+	script("frozen message", "'use strict'; var m = Object.freeze({ action: 'msg', result: raw(), n: 1 }); var r = JSON.parse(encode(m)); /n.o conclu.do/.test(r.result) && r.n === 1 && m.result === raw()");
+	script("caller keeps its object", "var m = { result: raw(), inner: { a: 1 } }; encode(m); m.result === raw() && Object.keys(m).join() === 'result,inner'");
+	script("read-only and getter", "var m = {}; Object.defineProperty(m, 'a', { value: raw(), enumerable: true }); Object.defineProperty(m, 'b', { get: raw, enumerable: true }); Object.defineProperty(m, 'c', { value: 1 }); var r = JSON.parse(encode(m)); Object.keys(r).join() === 'a,b' && r.a === r.b");
+	script("same JSON otherwise", "function T() { this.x = 1; } T.prototype.toJSON = function () { return { t: this.x }; }; var all = [{ a: 'b', u: undefined, f: function () { }, n: null, d: new Date(0), l: [1, 'x'], o: { p: 1 }, __proto__x: 2 }, [1, 'a'], new T(), {}, new Date(0)]; all.every(function (v) { return encode(v) === JSON.stringify(v); })");
 }
 int main(void)
 {
@@ -34,6 +60,7 @@ int main(void)
 #else
 	check("stray byte", "n\xE3o", "n\xEF\xBF\xBDo");
 #endif
+	scripts();
 	check("valid", "a\xC3\xA3\xE2\x82\xAC\xF0\x9F\x98\x80", "a\xC3\xA3\xE2\x82\xAC\xF0\x9F\x98\x80");
 	check("surrogate pair", "x\xED\xA0\xBD\xED\xB8\x80y", "x\xF0\x9F\x98\x80y");
 	check("empty", "", "");
